@@ -3,7 +3,7 @@
 .streamlit/secrets.toml
 
 # Clinic patient data
-appointments.csv
+/appointments.csv
 
 # Python-generated files
 __pycache__/
