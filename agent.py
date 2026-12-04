@@ -1615,7 +1615,7 @@ RULES & POLICIES:
 # Static default instruction for imports
 SYSTEM_INSTRUCTION = get_system_instruction()
 
-def call_gemini_with_retry(client: genai.Client, model: str, contents: list, config: types.GenerateContentConfig, max_retries: int = 6) -> types.GenerateContentResponse:
+def call_gemini_with_retry(client: genai.Client, model: str, contents: list, config: types.GenerateContentConfig, max_retries: int = 6, on_wait=None) -> types.GenerateContentResponse:
     """Call Gemini API with automatic retry and backoff on 429 and 503 errors."""
     wait_time = 3.0
     for attempt in range(max_retries):
@@ -1640,7 +1640,13 @@ def call_gemini_with_retry(client: genai.Client, model: str, contents: list, con
                 else:
                     sleep_sec = wait_time
                     wait_time = min(wait_time * 2, 60.0)
-                print(f"[Gemini is busy. Waiting {int(sleep_sec)}s before retrying...]")
+                wait_seconds = int(sleep_sec)
+                print(f"[Gemini is busy. Waiting {wait_seconds}s before retrying...]")
+                if on_wait is not None:
+                    try:
+                        on_wait(wait_seconds)
+                    except Exception:
+                        pass
                 time.sleep(sleep_sec)
                 continue
             raise e

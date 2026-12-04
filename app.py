@@ -566,12 +566,55 @@ div.doc-card-button-wrapper button:hover {
     color: #14524F !important;
 }
 
+/* Status / Thinking Box & Expander Theme */
+[data-testid="stExpander"] {
+    background-color: #FFFFFF !important;
+    border: 1px solid rgba(20, 82, 79, 0.22) !important;
+    border-radius: 10px !important;
+    box-shadow: 0 1px 3px rgba(20, 82, 79, 0.04) !important;
+    overflow: hidden !important;
+}
+[data-testid="stExpander"] details {
+    border: none !important;
+    background-color: #FFFFFF !important;
+}
+[data-testid="stExpander"] summary {
+    font-family: 'Figtree', system-ui, -apple-system, sans-serif !important;
+    color: #14524F !important;
+    font-weight: 600 !important;
+    font-size: 0.92rem !important;
+    background-color: #F5F8F7 !important;
+    padding: 0.55rem 0.9rem !important;
+}
+[data-testid="stExpander"] summary:hover {
+    background-color: #E2EBE8 !important;
+    color: #14524F !important;
+}
+[data-testid="stExpander"] summary svg,
+[data-testid="stExpander"] summary [data-testid="stIconMaterial"] {
+    color: #14524F !important;
+}
+[data-testid="stExpanderDetails"] {
+    background-color: #FFFFFF !important;
+    color: #1D2B2E !important;
+    font-family: 'Figtree', system-ui, -apple-system, sans-serif !important;
+    padding: 0.65rem 0.95rem !important;
+}
+[data-testid="stExpanderDetails"] p {
+    font-family: 'Figtree', system-ui, -apple-system, sans-serif !important;
+    color: #1D2B2E !important;
+    font-size: 0.88rem !important;
+    line-height: 1.45 !important;
+    margin-bottom: 0.3rem !important;
+}
+
 /* Disable unwanted animations, keep spinner */
 *, *::before, *::after {
     transition: none !important;
     animation: none !important;
 }
-[data-testid="stSpinner"] > div, .stSpinner > div {
+[data-testid="stSpinner"] > div, .stSpinner > div,
+[data-testid="stExpander"] summary [data-testid="stSpinner"] > div {
     animation: rotate 0.75s linear infinite !important;
 }
 
@@ -723,6 +766,94 @@ def render_doctor_avatar(first_name: str, initials: str, bg_color: str, text_col
         except Exception:
             pass
     return f'<div class="doc-card-avatar-initials" style="background-color: {bg_color}; color: {text_color};">{html.escape(initials)}</div>'
+
+def format_tool_step_start(fn_name: str, fn_args: dict) -> str:
+    """Return a friendly live status line before executing a tool."""
+    args = fn_args or {}
+    doc = args.get("doctor")
+    dt = args.get("date")
+    t = args.get("time")
+    pat = args.get("patient_name")
+
+    if fn_name == "find_free_slots":
+        parts = ["Checking free slots"]
+        if doc:
+            parts.append(f"for {doc}")
+        if t:
+            parts.append(f"at {t}")
+        if dt:
+            parts.append(f"on {dt}")
+        return " ".join(parts) + "..."
+
+    if fn_name == "book_slot":
+        parts = ["Preparing your booking"]
+        if doc:
+            parts.append(f"with {doc}")
+        if dt:
+            parts.append(f"on {dt}")
+        if t:
+            parts.append(f"at {t}")
+        return " ".join(parts) + "..."
+
+    if fn_name == "find_my_appointments":
+        if pat:
+            return f"Looking up appointments for {pat}..."
+        return "Looking up appointments..."
+
+    if fn_name == "cancel_appointment":
+        parts = ["Preparing to cancel your appointment"]
+        if doc:
+            parts.append(f"with {doc}")
+        if dt:
+            parts.append(f"on {dt}")
+        if t:
+            parts.append(f"at {t}")
+        return " ".join(parts) + "..."
+
+    if fn_name == "reschedule_appointment":
+        target_doc = args.get("new_doctor") or doc
+        target_dt = args.get("new_date")
+        target_t = args.get("new_time")
+        parts = ["Preparing to move your appointment"]
+        if target_doc:
+            parts.append(f"with {target_doc}")
+        if target_dt:
+            parts.append(f"to {target_dt}")
+        if target_t:
+            parts.append(f"at {target_t}" if target_dt else f"to {target_t}")
+        return " ".join(parts) + "..."
+
+    return f"Running {fn_name}..."
+
+def format_tool_step_result(fn_name: str, fn_args: dict, result: dict) -> str:
+    """Return a short plain-language result line after a read-only tool finishes."""
+    if not isinstance(result, dict):
+        return "Done"
+
+    if fn_name == "find_free_slots":
+        if not result.get("success"):
+            return str(result.get("error") or "Could not check free slots")
+        slots = result.get("free_slots", [])
+        if slots:
+            count = len(slots)
+            return f"Found {count} free slot" if count == 1 else f"Found {count} free slots"
+        nearest = result.get("nearest_free_slots", [])
+        if nearest:
+            return f"No free slots at that time (found {len(nearest)} nearest options)"
+        return "No free slots at that time"
+
+    if fn_name == "find_my_appointments":
+        if result.get("success") is False and result.get("error"):
+            return str(result.get("error"))
+        appts = result.get("appointments", [])
+        count = result.get("count", len(appts))
+        if count == 0:
+            return "No active appointments found"
+        if count == 1:
+            return "Found 1 appointment"
+        return f"Found {count} appointments"
+
+    return "Done"
 
 def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
     """Format each tool call in clear, human plain words without raw JSON."""
@@ -1517,14 +1648,17 @@ if prompt_to_process and not st.session_state.pending_action:
         parts=[types.Part.from_text(text=prompt_to_process)]
     ))
 
-    # 3. Agent execution loop wrapped in spinner (UX Rule 2)
+    # 3. Agent execution loop wrapped in live status display (UX Rule 2)
     tools_executed = []
     final_agent_text = ""
     action_intercepted = False
     turn_failed = False
     new_choices_collected = []
 
-    with st.spinner("Checking the diary..."):
+    with st.status("Thinking...", expanded=True) as status:
+        def _on_wait(seconds: int):
+            status.write(f"Gemini is busy, retrying in {seconds} seconds...")
+
         try:
             client = genai.Client(api_key=api_key)
             config = types.GenerateContentConfig(
@@ -1543,7 +1677,15 @@ if prompt_to_process and not st.session_state.pending_action:
             }
 
             for turn in range(5):
-                response = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                if turn > 0:
+                    status.write("Writing the reply...")
+                response = call_gemini_with_retry(
+                    client,
+                    MODEL_NAME,
+                    st.session_state.gemini_history,
+                    config,
+                    on_wait=_on_wait,
+                )
 
                 if response.function_calls:
                     mutating_call = next((fc for fc in response.function_calls if fc.name in MUTATING_TOOLS), None)
@@ -1557,14 +1699,19 @@ if prompt_to_process and not st.session_state.pending_action:
 
                             tool_res_parts = []
                             for fc in other_calls:
+                                fc_args = fc.args or {}
+                                status.write(format_tool_step_start(fc.name, fc_args))
                                 fn = tool_map.get(fc.name)
-                                res = fn(**(fc.args or {})) if fn else {"error": f"Unknown tool '{fc.name}'"}
-                                tools_executed.append(format_tool_call_plain(fc.name, fc.args or {}, res))
+                                res = fn(**fc_args) if fn else {"error": f"Unknown tool '{fc.name}'"}
+                                if fc.name in ("find_free_slots", "find_my_appointments"):
+                                    status.write(format_tool_step_result(fc.name, fc_args, res))
+                                tools_executed.append(format_tool_call_plain(fc.name, fc_args, res))
                                 tool_res_parts.append(types.Part.from_function_response(name=fc.name, response={"result": res}))
                             st.session_state.gemini_history.append(types.Content(role="user", parts=tool_res_parts))
 
                         # Save pending action to st.session_state without running mutating tool
                         args = mutating_call.args or {}
+                        status.write(format_tool_step_start(mutating_call.name, args))
                         single_fc_content = types.Content(
                             role="model",
                             parts=[types.Part.from_function_call(name=mutating_call.name, args=args)]
@@ -1588,10 +1735,14 @@ if prompt_to_process and not st.session_state.pending_action:
                             fn_name = fn_call.name
                             fn_args = fn_call.args or {}
 
+                            status.write(format_tool_step_start(fn_name, fn_args))
                             if fn_name in tool_map:
                                 result = tool_map[fn_name](**fn_args)
                             else:
                                 result = {"error": f"Unknown tool '{fn_name}'"}
+
+                            if fn_name in ("find_free_slots", "find_my_appointments"):
+                                status.write(format_tool_step_result(fn_name, fn_args, result))
 
                             tools_executed.append(format_tool_call_plain(fn_name, fn_args, result))
                             tool_response_parts.append(
@@ -1612,7 +1763,14 @@ if prompt_to_process and not st.session_state.pending_action:
 
             if not action_intercepted:
                 if not final_agent_text:
-                    summary_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                    status.write("Writing the reply...")
+                    summary_resp = call_gemini_with_retry(
+                        client,
+                        MODEL_NAME,
+                        st.session_state.gemini_history,
+                        config,
+                        on_wait=_on_wait,
+                    )
                     if summary_resp.candidates and summary_resp.candidates[0].content:
                         st.session_state.gemini_history.append(summary_resp.candidates[0].content)
                     final_agent_text = summary_resp.text or ""
@@ -1625,8 +1783,11 @@ if prompt_to_process and not st.session_state.pending_action:
                 })
                 if new_choices_collected:
                     st.session_state.last_tool_choices = new_choices_collected[:6]
+
+            status.update(label="Done", state="complete", expanded=False)
         except Exception:
             turn_failed = True
+            status.update(label="Gemini is busy", state="error", expanded=False)
 
     if turn_failed:
         st.markdown("""
