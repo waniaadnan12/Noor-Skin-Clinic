@@ -4,6 +4,10 @@
 
 # Clinic patient data
 /appointments.csv
+conversations.csv
+blocked_slots.csv
+review_log.csv
+seen_sessions.csv
 
 # Python-generated files
 __pycache__/

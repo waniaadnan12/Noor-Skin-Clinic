@@ -32,3 +32,11 @@ AI appointment booking assistant for **Noor Skin Clinic** in Karachi. Supports *
   ```bash
   streamlit run app.py
   ```
+
+## Admin Console
+
+To enable the clinic Admin Console (`pages/admin.py`, accessible from the Streamlit sidebar):
+
+1. Set `ADMIN_PASSCODE` in `.env` (or `.streamlit/secrets.toml`).
+2. Open the Streamlit app and select **admin** in the sidebar navigation.
+3. Enter your passcode to view conversations, the review queue (urgent symptoms, cancellations, reschedules), appointments, and doctor schedule blocks.

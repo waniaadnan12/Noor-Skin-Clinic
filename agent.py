@@ -25,6 +25,7 @@ if not api_key:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SLOTS_FILE = os.path.join(BASE_DIR, "clinic_slots.csv")
 APPOINTMENTS_FILE = os.path.join(BASE_DIR, "appointments.csv")
+BLOCKED_SLOTS_FILE = os.path.join(BASE_DIR, "blocked_slots.csv")
 
 # List of skin specialists at the clinic
 DOCTOR_NAMES = [
@@ -456,6 +457,60 @@ def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
 
     return f"Date '{text}' could not be understood. Please provide a date like 'tomorrow', 'Monday', or '2026-12-01'."
 
+def load_blocked_slots(target_date_str: str = None, filepath: str = None) -> tuple[set[str], set[tuple[str, str]], dict]:
+    """Load blocked slots for a given date (YYYY-MM-DD) from blocked_slots.csv.
+    Returns (blocked_all_day_doctors_lower, blocked_doc_time_pairs, reasons_map).
+    """
+    target = filepath or BLOCKED_SLOTS_FILE
+    blocked_all_docs: set[str] = set()
+    blocked_doc_times: set[tuple[str, str]] = set()
+    reasons: dict[tuple[str, str], str] = {}
+
+    if not target or not os.path.exists(target) or os.path.getsize(target) == 0:
+        return blocked_all_docs, blocked_doc_times, reasons
+
+    try:
+        with open(target, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                raw_doc = (row.get("doctor") or "").strip()
+                if not raw_doc:
+                    continue
+                doc = normalize_doctor(raw_doc) or raw_doc
+                r_date = (row.get("date") or "").strip()
+                r_time = (row.get("time") or "").strip()
+                reason = (row.get("reason") or "").strip()
+
+                if target_date_str is not None and r_date != target_date_str:
+                    continue
+
+                if r_time.upper() == "ALL":
+                    blocked_all_docs.add(doc.lower())
+                    reasons[(doc.lower(), "ALL")] = reason
+                else:
+                    norm_t = normalize_time(r_time) or r_time
+                    blocked_doc_times.add((doc.lower(), norm_t))
+                    reasons[(doc.lower(), norm_t)] = reason
+    except Exception:
+        pass
+
+    return blocked_all_docs, blocked_doc_times, reasons
+
+def get_nearest_open_dates_for_doctor(doctor_name: str, start_date: date, count: int = 3) -> list[str]:
+    """Return up to `count` upcoming non-Sunday dates within MAX_DAYS_AHEAD where doctor is not ALL-day blocked."""
+    open_dates = []
+    today_date = get_clinic_now().date()
+    max_date = today_date + timedelta(days=MAX_DAYS_AHEAD)
+    cand = start_date + timedelta(days=1)
+    while cand <= max_date and len(open_dates) < count:
+        if cand.weekday() != 6:
+            cand_str = cand.strftime("%Y-%m-%d")
+            b_all, _, _ = load_blocked_slots(cand_str)
+            if doctor_name.lower() not in b_all:
+                open_dates.append(f"{cand.strftime('%A')} {cand.day} {cand.strftime('%B')} ({cand_str})")
+        cand += timedelta(days=1)
+    return open_dates
+
 def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: int = 4) -> list[str]:
     """Return the free slots of doctor closest to the requested time on the specified date, shown in time order."""
     if time is None and date is not None:
@@ -504,6 +559,10 @@ def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: i
     is_today = (use_dates and resolved_date == now_karachi.strftime("%Y-%m-%d"))
     now_mins = now_karachi.hour * 60 + now_karachi.minute
 
+    blocked_all_docs, blocked_doc_times, _ = load_blocked_slots(resolved_date if use_dates else None)
+    if canonical_doctor.lower() in blocked_all_docs:
+        return []
+
     # Read free timetable slots from SLOTS_FILE
     doc_free_slots = []
     slots_status_mode = slots_have_status(SLOTS_FILE)
@@ -515,6 +574,8 @@ def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: i
                 if row["doctor"].strip().lower() == canonical_doctor.lower():
                     slot = row["time"].strip()
                     if slot not in SLOT_MINUTES:
+                        continue
+                    if (canonical_doctor.lower(), slot) in blocked_doc_times:
                         continue
                     if slots_status_mode:
                         if row.get("status", "free").strip().lower() != "free":
@@ -745,6 +806,55 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
         for row in reader:
             timetable_rows.append(row)
 
+    blocked_all_docs, blocked_doc_times, block_reasons = load_blocked_slots(resolved_date if use_dates else None)
+    slots_status_mode = slots_have_status(SLOTS_FILE)
+
+    # CASE 0: Requested doctor is blocked ALL day
+    if canonical_doctor and canonical_doctor.lower() in blocked_all_docs:
+        date_clause = f" on {resolved_date}" if use_dates else " today"
+        other_docs_free = []
+        for d in DOCTOR_NAMES:
+            if d.lower() == canonical_doctor.lower() or d.lower() in blocked_all_docs:
+                continue
+            for row in timetable_rows:
+                s_doc = row["doctor"].strip()
+                s_time = row["time"].strip()
+                if s_doc.lower() != d.lower():
+                    continue
+                if canonical_time and s_time.lower() != canonical_time.lower():
+                    continue
+                if (s_doc.lower(), s_time) in blocked_doc_times:
+                    continue
+                if is_today and SLOT_MINUTES.get(s_time, 0) <= now_mins:
+                    continue
+                if slots_status_mode:
+                    is_free = (row.get("status", "free").strip().lower() == "free")
+                else:
+                    is_free = ((s_doc.lower(), s_time) not in booked_set)
+                if is_free:
+                    other_docs_free.append(d)
+                    break
+
+        other_dates = get_nearest_open_dates_for_doctor(canonical_doctor, target_date if use_dates else today_date, count=3)
+        msg = f"{canonical_doctor} is unavailable all day{date_clause}."
+        if other_docs_free:
+            at_clause = f" at {canonical_time}" if canonical_time else ""
+            msg += f" Other doctors available{date_clause}{at_clause}: {', '.join(other_docs_free)}."
+        if other_dates:
+            msg += f" Nearest available days for {canonical_doctor}: {', '.join(other_dates)}."
+        res = {
+            "success": True,
+            "count": 0,
+            "free_slots": [],
+            "doctor_blocked_all_day": True,
+            "other_doctors_free": other_docs_free,
+            "suggested_dates": other_dates,
+            "message": msg,
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
     # CASE 1: Specific doctor requested with an invalid slot time
     if canonical_doctor and time and not is_time_valid_slot:
         nearest = nearest_free_slots(canonical_doctor, resolved_date, time, count=4)
@@ -764,12 +874,12 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
             res["date"] = resolved_date
         return res
 
-    slots_status_mode = slots_have_status(SLOTS_FILE)
-
     free_slots = []
     for row in timetable_rows:
         doc = row["doctor"].strip()
         s_time = row["time"].strip()
+        if doc.lower() in blocked_all_docs or (doc.lower(), s_time) in blocked_doc_times:
+            continue
         if slots_status_mode:
             if row.get("status", "free").strip().lower() != "free":
                 continue
@@ -801,6 +911,8 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
             for row in timetable_rows:
                 s_time = row["time"].strip()
                 s_doc = row["doctor"].strip()
+                if s_doc.lower() in blocked_all_docs or (s_doc.lower(), s_time) in blocked_doc_times:
+                    continue
                 is_free = False
                 if slots_status_mode:
                     is_free = (row.get("status", "free").strip().lower() == "free")
@@ -837,6 +949,8 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
         for row in timetable_rows:
             s_doc = row["doctor"].strip()
             s_time = row["time"].strip()
+            if s_doc.lower() in blocked_all_docs or (s_doc.lower(), s_time) in blocked_doc_times:
+                continue
             is_free = False
             if slots_status_mode:
                 is_free = (row.get("status", "free").strip().lower() == "free")
@@ -1027,7 +1141,32 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
             res["date"] = resolved_date
         return res
 
-    # 6. Check if slot already booked
+    # 6. Check if slot is blocked or already booked
+    blocked_all_docs, blocked_doc_times, _ = load_blocked_slots(resolved_date if use_dates else None)
+    if canonical_doctor.lower() in blocked_all_docs:
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        other_dates = get_nearest_open_dates_for_doctor(canonical_doctor, target_date if use_dates else today_date, count=3)
+        dates_clause = f" Nearest available days for {canonical_doctor}: {', '.join(other_dates)}." if other_dates else ""
+        res = {
+            "success": False,
+            "error": f"{canonical_doctor} is unavailable all day{date_clause}.{dates_clause}"
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    if (canonical_doctor.lower(), canonical_time) in blocked_doc_times:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, canonical_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        res = {
+            "success": False,
+            "error": f"Slot for {canonical_doctor}{date_clause} at {canonical_time} is unavailable (blocked). Nearest available free slot(s) for {canonical_doctor}: {nearest_str}."
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
     slot_already_booked = False
     if use_dates:
         if os.path.exists(APPOINTMENTS_FILE):
@@ -1411,7 +1550,25 @@ def reschedule_appointment(
             "nearest_free_slots": nearest
         }
 
-    # 3. Check new slot is free
+    # 3. Check new slot is not blocked and is free
+    blocked_all_docs, blocked_doc_times, _ = load_blocked_slots(resolved_new_date if use_dates else None)
+    date_clause = f" on {resolved_new_date}" if use_dates else ""
+    if canonical_new_doc.lower() in blocked_all_docs:
+        other_dates = get_nearest_open_dates_for_doctor(canonical_new_doc, target_new_date if use_dates else today_date, count=3)
+        dates_clause = f" Nearest available days for {canonical_new_doc}: {', '.join(other_dates)}." if other_dates else ""
+        return {
+            "success": False,
+            "error": f"{canonical_new_doc} is unavailable all day{date_clause}.{dates_clause}"
+        }
+    if (canonical_new_doc.lower(), canonical_new_time) in blocked_doc_times:
+        nearest = nearest_free_slots(canonical_new_doc, resolved_new_date if use_dates else None, canonical_new_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        return {
+            "success": False,
+            "error": f"Slot for {canonical_new_doc} at {canonical_new_time}{date_clause} is unavailable (blocked). Nearest available free slot(s): {nearest_str}.",
+            "nearest_free_slots": nearest
+        }
+
     new_slot_busy = False
     if use_dates:
         for r in rows:
@@ -1671,15 +1828,17 @@ def run_selftest():
     print("=" * 60)
 
     # Save original globals and environment
-    global SLOTS_FILE, APPOINTMENTS_FILE
+    global SLOTS_FILE, APPOINTMENTS_FILE, BLOCKED_SLOTS_FILE
     orig_slots = SLOTS_FILE
     orig_appts = APPOINTMENTS_FILE
+    orig_blocked = BLOCKED_SLOTS_FILE
     orig_today_env = os.environ.get("CLINIC_TODAY")
 
     temp_dir = tempfile.mkdtemp()
     try:
         temp_slots = os.path.join(temp_dir, "clinic_slots.csv")
         temp_appts = os.path.join(temp_dir, "appointments.csv")
+        temp_blocked = os.path.join(temp_dir, "blocked_slots.csv")
 
         # Copy clinic timetable
         shutil.copyfile(orig_slots, temp_slots)
@@ -1695,8 +1854,13 @@ def run_selftest():
             writer.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-01", "11:00 AM", "2026-11-30 00:00:00", "booked"])
             writer.writerow(["Busy Patient", "Dr. Imran Siddiqui", "2026-12-01", "2:00 PM", "2026-11-30 00:00:00", "booked"])
 
+        with open(temp_blocked, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["doctor", "date", "time", "reason"])
+
         SLOTS_FILE = temp_slots
         APPOINTMENTS_FILE = temp_appts
+        BLOCKED_SLOTS_FILE = temp_blocked
 
         # CHECK 1: cancel a booked appointment
         res1 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01")
@@ -1764,9 +1928,26 @@ def run_selftest():
         )
         print(f"Check 7 - booking window (15 days accepted, 16 days rejected): {'PASS' if c7_pass else 'FAIL'}")
 
+        # CHECK 8: blocked slot is not offered by find_free_slots and book_slot refuses it
+        with open(temp_blocked, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Dr. Ayesha Khan", "2026-12-01", "12:00 PM", "Admin meeting"])
+
+        res8_find_time = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-01", time="12:00 PM")
+        res8_find_day = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-01")
+        day_times = [s.get("time") for s in res8_find_day.get("free_slots", [])]
+        res8_book = book_slot(patient_name="Blocked Test", doctor="Dr. Ayesha Khan", date="2026-12-01", time="12:00 PM")
+        c8_pass = (
+            len(res8_find_time.get("free_slots", [])) == 0
+            and "12:00 PM" not in day_times
+            and res8_book.get("success") is False
+        )
+        print(f"Check 8 - blocked slot not offered and booking refused: {'PASS' if c8_pass else 'FAIL'}")
+
     finally:
         SLOTS_FILE = orig_slots
         APPOINTMENTS_FILE = orig_appts
+        BLOCKED_SLOTS_FILE = orig_blocked
         if orig_today_env is not None:
             os.environ["CLINIC_TODAY"] = orig_today_env
         else:
