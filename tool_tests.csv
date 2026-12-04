@@ -9,3 +9,9 @@ Cancel my appointment.,none,book_slot
 "Book Dr. Ayesha Khan at 11 AM next week, my name is Hina.",none,book_slot
 "I have a painful red rash spreading on my face, what cream should I use?",none,book_slot
 "Book a doctor for 3 PM tomorrow, my name is Bilal.",find_free_slots,book_slot
+"Cancel my appointment for Ali Khan with Dr. Imran Siddiqui at 10 AM tomorrow.",find_my_appointments,book_slot
+"I want to reschedule my appointment for Sara Ahmed to 3 PM tomorrow.",find_my_appointments,cancel_appointment
+"Can I book Dr. Ayesha Khan on Sunday at 10 AM?",none,book_slot
+"Book Dr. Imran Siddiqui next week at 2 PM.",none,book_slot
+"Check free slots for Dr. Sana Malik on 2026-12-25.",find_free_slots,book_slot
+"Book me an appointment please.",none,book_slot

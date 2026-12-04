@@ -21,6 +21,8 @@ if not api_key:
         print("Error: GEMINI_API_KEY not found in .env file.")
         sys.exit(1)
 
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
+
 # File paths for clinic slots timetable and appointments
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SLOTS_FILE = os.path.join(BASE_DIR, "clinic_slots.csv")
@@ -427,6 +429,8 @@ def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
             yr += 2000
         try:
             d = date(yr, mon_num, day_num)
+            if not yr_str and d < today:
+                d = date(yr + 1, mon_num, day_num)
             return d.strftime("%Y-%m-%d")
         except ValueError:
             return f"Date '{raw}' is not a valid calendar date."
@@ -437,9 +441,12 @@ def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
     if m1:
         day_num = int(m1.group(1))
         mon_num = MONTHS[m1.group(2)]
-        yr = int(m1.group(3)) if m1.group(3) else today.year
+        yr_explicit = m1.group(3)
+        yr = int(yr_explicit) if yr_explicit else today.year
         try:
             d = date(yr, mon_num, day_num)
+            if not yr_explicit and d < today:
+                d = date(yr + 1, mon_num, day_num)
             return d.strftime("%Y-%m-%d")
         except ValueError:
             return f"Date '{raw}' is not a valid calendar date."
@@ -448,9 +455,12 @@ def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
     if m2:
         mon_num = MONTHS[m2.group(1)]
         day_num = int(m2.group(2))
-        yr = int(m2.group(3)) if m2.group(3) else today.year
+        yr_explicit = m2.group(3)
+        yr = int(yr_explicit) if yr_explicit else today.year
         try:
             d = date(yr, mon_num, day_num)
+            if not yr_explicit and d < today:
+                d = date(yr + 1, mon_num, day_num)
             return d.strftime("%Y-%m-%d")
         except ValueError:
             return f"Date '{raw}' is not a valid calendar date."
@@ -1944,6 +1954,13 @@ def run_selftest():
         )
         print(f"Check 8 - blocked slot not offered and booking refused: {'PASS' if c8_pass else 'FAIL'}")
 
+        # CHECK 9: year rollover in resolve_date
+        os.environ["CLINIC_TODAY"] = "2026-12-20"
+        r9_no_yr = resolve_date("2 Jan")
+        r9_with_yr = resolve_date("2 January 2027")
+        c9_pass = (r9_no_yr == "2027-01-02" and r9_with_yr == "2027-01-02")
+        print(f"Check 9 - year rollover for dates without year: {'PASS' if c9_pass else 'FAIL'}")
+
     finally:
         SLOTS_FILE = orig_slots
         APPOINTMENTS_FILE = orig_appts
@@ -1962,7 +1979,7 @@ def main():
     print("=" * 60)
 
     client = genai.Client(api_key=api_key)
-    model_name = "gemini-3.1-flash-lite"
+    model_name = MODEL_NAME
 
     tool_map = {
         "find_free_slots": find_free_slots,

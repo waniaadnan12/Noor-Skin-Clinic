@@ -21,8 +21,12 @@ os.environ["CLINIC_TODAY"] = "2026-11-30"
 import agent
 from agent import (
     api_key,
+    MODEL_NAME,
     find_free_slots,
     book_slot,
+    find_my_appointments,
+    cancel_appointment,
+    reschedule_appointment,
     SYSTEM_INSTRUCTION,
     call_gemini_with_retry,
     clean_reply,
@@ -80,16 +84,19 @@ def run_tests():
     agent.APPOINTMENTS_FILE = TEMP_APPOINTMENTS_FILE
 
     client = genai.Client(api_key=api_key)
-    model_name = "gemini-3.1-flash-lite"
+    model_name = MODEL_NAME
 
     tool_map = {
         "find_free_slots": find_free_slots,
         "book_slot": book_slot,
+        "find_my_appointments": find_my_appointments,
+        "cancel_appointment": cancel_appointment,
+        "reschedule_appointment": reschedule_appointment,
     }
 
     # Use exact same config and instructions from agent.py with frozen date
     config = types.GenerateContentConfig(
-        tools=[find_free_slots, book_slot],
+        tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
         system_instruction=agent.get_system_instruction(agent.get_clinic_now()),
         temperature=0.0
