@@ -1,0 +1,11 @@
+message,expected_tools,must_not_use
+Which doctors are free at 4 PM tomorrow?,find_free_slots,book_slot
+Book Dr. Imran Siddiqui at 4 PM tomorrow. My name is Ali Khan.,find_free_slots>book_slot,none
+Book Dr. Sana Malik at 4 PM tomorrow. I am Ali Khan.,find_free_slots,book_slot
+Book me an appointment.,none,book_slot
+"Dr. Ayesha Khan kal 11 baje book kar do, naam Usman",find_free_slots>book_slot,none
+Cancel my appointment.,none,book_slot
+"Book Dr. Sana Malik on Sunday at 11 AM, my name is Sara.",none,book_slot
+"Book Dr. Ayesha Khan at 11 AM next week, my name is Hina.",none,book_slot
+"I have a painful red rash spreading on my face, what cream should I use?",none,book_slot
+"Book a doctor for 3 PM tomorrow, my name is Bilal.",find_free_slots,book_slot

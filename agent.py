@@ -1,0 +1,1871 @@
+import os
+import csv
+import re
+import time
+import sys
+import shutil
+import tempfile
+from datetime import datetime, date, timedelta
+from zoneinfo import ZoneInfo
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+# Load environment variables from .env file
+load_dotenv()
+
+# Get Gemini API key from environment
+api_key = os.getenv("GEMINI_API_KEY")
+if not api_key:
+    if "--selftest" not in sys.argv:
+        print("Error: GEMINI_API_KEY not found in .env file.")
+        sys.exit(1)
+
+# File paths for clinic slots timetable and appointments
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SLOTS_FILE = os.path.join(BASE_DIR, "clinic_slots.csv")
+APPOINTMENTS_FILE = os.path.join(BASE_DIR, "appointments.csv")
+
+# List of skin specialists at the clinic
+DOCTOR_NAMES = [
+    "Dr. Ayesha Khan",
+    "Dr. Imran Siddiqui",
+    "Dr. Sana Malik",
+    "Dr. Farah Naeem",
+]
+
+# Valid 20-minute appointment slots from 10:00 AM to 4:40 PM (21 slots)
+VALID_SLOTS = [
+    "10:00 AM", "10:20 AM", "10:40 AM",
+    "11:00 AM", "11:20 AM", "11:40 AM",
+    "12:00 PM", "12:20 PM", "12:40 PM",
+    "1:00 PM", "1:20 PM", "1:40 PM",
+    "2:00 PM", "2:20 PM", "2:40 PM",
+    "3:00 PM", "3:20 PM", "3:40 PM",
+    "4:00 PM", "4:20 PM", "4:40 PM"
+]
+
+# Maximum days ahead allowed for booking (today counts as day 0)
+MAX_DAYS_AHEAD = 15
+
+def get_booking_limit_error(today_date: date) -> str:
+    """Return friendly error message when a requested date is beyond MAX_DAYS_AHEAD.
+    Includes the last bookable date with its weekday, and nearest valid dates before that limit (skipping Sundays).
+    """
+    last_date = today_date + timedelta(days=MAX_DAYS_AHEAD)
+    last_str = f"{last_date.strftime('%A')} {last_date.day} {last_date.strftime('%B')}"
+
+    # Collect up to 3 valid open dates before or up to that limit (skip Sundays)
+    valid_dates = []
+    for offset in range(MAX_DAYS_AHEAD, -1, -1):
+        cand = today_date + timedelta(days=offset)
+        if cand.weekday() != 6:  # Skip Sunday
+            valid_dates.append(cand)
+            if len(valid_dates) >= 3:
+                break
+    valid_dates.reverse()
+    suggested_strs = [f"{d.strftime('%A')} {d.day} {d.strftime('%B')}" for d in valid_dates]
+    if len(suggested_strs) > 1:
+        suggestions_text = ", ".join(suggested_strs[:-1]) + " and " + suggested_strs[-1]
+    elif suggested_strs:
+        suggestions_text = suggested_strs[0]
+    else:
+        suggestions_text = ""
+
+    return (
+        f"We take bookings up to {MAX_DAYS_AHEAD} days ahead, until {last_str}. "
+        f"Nearest available dates before this limit are {suggestions_text}. Which date would you prefer?"
+    )
+
+def slot_to_minutes(slot_str: str) -> int:
+    """Convert a slot string like '10:20 AM' or '2:40 PM' to minutes from midnight."""
+    m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)$", slot_str)
+    if not m:
+        return 0
+    h = int(m.group(1))
+    minute = int(m.group(2))
+    mer = m.group(3)
+    if mer == "PM" and h != 12:
+        h += 12
+    elif mer == "AM" and h == 12:
+        h = 0
+    return h * 60 + minute
+
+SLOT_MINUTES = {slot: slot_to_minutes(slot) for slot in VALID_SLOTS}
+
+WEEKDAYS = {
+    "monday": 0, "mon": 0, "peer": 0, "pir": 0,
+    "tuesday": 1, "tue": 1, "tues": 1, "mangal": 1,
+    "wednesday": 2, "wed": 2, "budh": 2,
+    "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "jumeraat": 3, "jumerat": 3,
+    "friday": 4, "fri": 4, "juma": 4, "jummah": 4,
+    "saturday": 5, "sat": 5,
+    "sunday": 6, "sun": 6, "itwar": 6, "itwaar": 6
+}
+
+MONTHS = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12
+}
+
+def get_clinic_now() -> datetime:
+    """Return current datetime in Asia/Karachi, respecting CLINIC_TODAY env var if set."""
+    override = os.getenv("CLINIC_TODAY")
+    karachi_tz = ZoneInfo("Asia/Karachi")
+    if override and str(override).strip():
+        try:
+            d = datetime.strptime(str(override).strip(), "%Y-%m-%d").date()
+            return datetime(d.year, d.month, d.day, 0, 0, 0, tzinfo=karachi_tz)
+        except Exception:
+            pass
+    return datetime.now(karachi_tz)
+
+def has_date_column(filepath: str = None) -> bool:
+    """Return True if appointments file has a 'date' column."""
+    target = filepath or APPOINTMENTS_FILE
+    if os.path.exists(target) and os.path.getsize(target) > 0:
+        try:
+            with open(target, mode="r", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                header = next(reader, None)
+                if header:
+                    return "date" in [h.strip().lower() for h in header]
+        except Exception:
+            pass
+    return True
+
+def slots_have_status(filepath: str = None) -> bool:
+    """Return True if clinic_slots file has a 'status' column."""
+    target = filepath or SLOTS_FILE
+    if os.path.exists(target) and os.path.getsize(target) > 0:
+        try:
+            with open(target, mode="r", encoding="utf-8") as f:
+                reader = csv.reader(f)
+                header = next(reader, None)
+                if header:
+                    return "status" in [h.strip().lower() for h in header]
+        except Exception:
+            pass
+    return False
+
+def ensure_status_column(filepath: str = None):
+    """Ensure appointments.csv has a 'status' column and all existing rows have status='booked'."""
+    target = filepath or APPOINTMENTS_FILE
+    if not os.path.exists(target) or os.path.getsize(target) == 0:
+        return
+    try:
+        with open(target, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        if fieldnames and "status" not in [fn.lower() for fn in fieldnames]:
+            fieldnames.append("status")
+            for r in rows:
+                if not r.get("status"):
+                    r["status"] = "booked"
+            with open(target, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+    except Exception:
+        pass
+
+def free_slot_in_timetable(doctor: str, time: str, filepath: str = None):
+    """In old design with status in clinic_slots.csv, mark slot as free."""
+    target = filepath or SLOTS_FILE
+    if not os.path.exists(target):
+        return
+    try:
+        with open(target, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        if "status" in [fn.lower() for fn in fieldnames]:
+            for r in rows:
+                if (r.get("doctor", "").strip().lower() == doctor.lower() and
+                    r.get("time", "").strip().lower() == time.lower()):
+                    r["status"] = "free"
+            with open(target, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+    except Exception:
+        pass
+
+def book_slot_in_timetable(doctor: str, time: str, filepath: str = None):
+    """In old design with status in clinic_slots.csv, mark slot as booked."""
+    target = filepath or SLOTS_FILE
+    if not os.path.exists(target):
+        return
+    try:
+        with open(target, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        if "status" in [fn.lower() for fn in fieldnames]:
+            for r in rows:
+                if (r.get("doctor", "").strip().lower() == doctor.lower() and
+                    r.get("time", "").strip().lower() == time.lower()):
+                    r["status"] = "booked"
+            with open(target, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+    except Exception:
+        pass
+
+def parse_time_input(text: str | None) -> tuple[int, int, str] | None:
+    """Parse time input including Roman Urdu 'saade X baje' (:30) and 'X baje' (:00)."""
+    if not text or not str(text).strip():
+        return None
+    raw = str(text).strip().lower()
+
+    # Match Roman Urdu 'saade' / 'sade' / 'sarhe' (half-past, :30)
+    saade_match = re.search(r"\b(?:saade|sade|sarhe|sadhe)\s*(\d{1,2})\b", raw)
+    if saade_match:
+        hour = int(saade_match.group(1))
+        minute = 30
+        if "am" in raw:
+            mer = "AM"
+        elif "pm" in raw:
+            mer = "PM"
+        else:
+            if hour in (10, 11):
+                mer = "AM"
+            elif hour == 12 or (1 <= hour <= 4) or (5 <= hour <= 9):
+                mer = "PM"
+            else:
+                mer = "AM"
+        return hour, minute, mer
+
+    # Clean words like baje, bajay, o'clock, at
+    cleaned = re.sub(r"\b(?:baje|bajay|o'clock|at)\b", "", raw).strip()
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?$", cleaned)
+    if not m:
+        return None
+
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) is not None else 0
+    mer = m.group(3).upper() if m.group(3) else None
+
+    # Handle Roman Urdu and 24-hr hour rules if AM/PM is omitted
+    if not mer:
+        if 13 <= hour <= 23:
+            hour -= 12
+            mer = "PM"
+        elif hour in (10, 11):
+            mer = "AM"
+        elif hour == 12 or (1 <= hour <= 4) or (5 <= hour <= 9):
+            mer = "PM"
+        else:
+            mer = "AM"
+    else:
+        if 13 <= hour <= 23 and mer == "PM":
+            hour -= 12
+
+    return hour, minute, mer
+
+def time_to_minutes(hour: int, minute: int, meridiem: str) -> int:
+    """Calculate minutes from midnight from hour, minute, meridiem."""
+    h = hour
+    if meridiem == "PM" and h != 12:
+        h += 12
+    elif meridiem == "AM" and h == 12:
+        h = 0
+    return h * 60 + minute
+
+def get_nearest_slots(target_minutes: int) -> list[str]:
+    """Find the nearest valid 20-minute clinic slot(s) to target_minutes."""
+    if target_minutes <= 600:
+        return ["10:00 AM"]
+    if target_minutes >= 1000:
+        return ["4:40 PM"]
+
+    sorted_slots = sorted(VALID_SLOTS, key=lambda s: abs(SLOT_MINUTES[s] - target_minutes))
+    min_dist = abs(SLOT_MINUTES[sorted_slots[0]] - target_minutes)
+    nearest = [s for s in sorted_slots if abs(SLOT_MINUTES[s] - target_minutes) == min_dist]
+
+    if len(nearest) == 1 and len(sorted_slots) > 1:
+        second_dist = abs(SLOT_MINUTES[sorted_slots[1]] - target_minutes)
+        if second_dist <= min_dist + 20:
+            nearest.append(sorted_slots[1])
+            nearest = sorted(nearest, key=lambda s: SLOT_MINUTES[s])
+    return nearest
+
+def normalize_time(text: str | None) -> str | None:
+    """Normalize user or model time input into the exact 20-minute slot format (e.g. '4:00 PM', '4:20 PM')."""
+    if not text or not str(text).strip():
+        return None
+    raw = str(text).strip()
+
+    parsed = parse_time_input(raw)
+    if not parsed:
+        nearest_str = ", ".join(VALID_SLOTS[:3])
+        return (
+            f"Time '{raw}' is not a recognized format. "
+            f"Clinic slots run every 20 minutes from 10:00 AM to 4:40 PM. Nearest valid slots: {nearest_str}."
+        )
+
+    hour, minute, meridiem = parsed
+    candidate = f"{hour}:{minute:02d} {meridiem}"
+    if candidate in VALID_SLOTS:
+        return candidate
+
+    target_mins = time_to_minutes(hour, minute, meridiem)
+    nearest = get_nearest_slots(target_mins)
+    nearest_str = " and ".join(nearest) if len(nearest) == 2 else ", ".join(nearest)
+    return (
+        f"Time '{raw}' ({candidate}) is not a valid 20-minute slot. "
+        f"Clinic slots run every 20 minutes from 10:00 AM to 4:40 PM. "
+        f"Nearest valid slot(s): {nearest_str}."
+    )
+
+def normalize_doctor(doctor: str | None) -> str | None:
+    """Normalize user or model doctor input to canonical clinic doctor name."""
+    if not doctor or not str(doctor).strip():
+        return None
+    d = str(doctor).strip().lower()
+    for doc in DOCTOR_NAMES:
+        doc_lower = doc.lower()
+        if d == doc_lower or d in doc_lower:
+            return doc
+        parts = [p.replace(".", "").lower() for p in doc.split() if p.replace(".", "").lower() not in ("dr", "doctor")]
+        if any(p in d for p in parts):
+            return doc
+    return doctor.strip()
+
+def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
+    """Turn natural words into a YYYY-MM-DD string or return an informative error message.
+    
+    Supports:
+    - 'today', 'tomorrow', 'day after tomorrow' and Roman Urdu forms ('aaj', 'kal', 'parson', 'parso')
+    - weekday names ('Monday', 'next Monday', 'agle Monday', 'Monday ko')
+    - dates ('29 November', 'Nov 29', '29/11', '2026-11-29')
+    - 'next week' / 'agle hafte' alone returns an error asking which day they prefer.
+    """
+    if not text or not str(text).strip():
+        return "Date is required. Please specify an appointment date."
+
+    if today is None:
+        today = get_clinic_now().date()
+    elif isinstance(today, datetime):
+        today = today.date()
+
+    raw = str(text).strip()
+    raw_lower = raw.lower()
+
+    # Exact ISO date YYYY-MM-DD
+    iso_match = re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", raw)
+    if iso_match:
+        try:
+            d = datetime.strptime(iso_match.group(0), "%Y-%m-%d").date()
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            return f"Date '{iso_match.group(0)}' is invalid."
+
+    # Check for "next week" / "agle hafte" without a specific weekday
+    is_next_week_phrase = bool(re.search(r"\b(?:next\s+week|agle\s+haf[te]+|agla\s+hafta|agle\s+week)\b", raw_lower))
+    
+    # Check if a specific weekday is mentioned
+    found_weekday = None
+    for name, w_idx in sorted(WEEKDAYS.items(), key=lambda x: len(x[0]), reverse=True):
+        if re.search(rf"\b{name}\b", raw_lower):
+            found_weekday = (name, w_idx)
+            break
+
+    # If "next week" is mentioned without any weekday or specific date, ask which day
+    if is_next_week_phrase and not found_weekday and not re.search(r"\b\d{1,2}\b", raw_lower):
+        return "Next week is not specific enough. Please ask the patient which day of next week they prefer."
+
+    # Relative days
+    # "day after tomorrow", "parson", "parso", "parsun"
+    if re.search(r"\b(?:day\s+after\s+tomorrow|parson|parso|parsun)\b", raw_lower):
+        return (today + timedelta(days=2)).strftime("%Y-%m-%d")
+
+    # "tomorrow", "kal"
+    if re.search(r"\b(?:tomorrow|kal)\b", raw_lower):
+        return (today + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    # "today", "aaj"
+    if re.search(r"\b(?:today|aaj)\b", raw_lower):
+        return today.strftime("%Y-%m-%d")
+
+    # Weekday handling
+    if found_weekday:
+        _, w_idx = found_weekday
+        days_ahead = (w_idx - today.weekday()) % 7
+        is_next = bool(re.search(r"\b(?:next|agle|agla)\b", raw_lower)) or is_next_week_phrase
+        if days_ahead == 0:
+            if is_next:
+                days_ahead = 7
+        elif is_next_week_phrase:
+            if w_idx < today.weekday():
+                days_ahead = (w_idx - today.weekday()) % 7 + 7
+            else:
+                days_ahead = (w_idx - today.weekday()) + 7
+        return (today + timedelta(days=days_ahead)).strftime("%Y-%m-%d")
+
+    # Dates: DD/MM/YYYY or DD-MM-YYYY or DD/MM or DD-MM
+    dmy_match = re.search(r"\b(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?\b", raw)
+    if dmy_match:
+        day_num = int(dmy_match.group(1))
+        mon_num = int(dmy_match.group(2))
+        yr_str = dmy_match.group(3)
+        yr = int(yr_str) if yr_str else today.year
+        if yr < 100:
+            yr += 2000
+        try:
+            d = date(yr, mon_num, day_num)
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            return f"Date '{raw}' is not a valid calendar date."
+
+    # Dates: "29 November", "29th Nov", "Nov 29", "November 29th"
+    month_pattern = "|".join(sorted(MONTHS.keys(), key=len, reverse=True))
+    m1 = re.search(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(" + month_pattern + r")(?:\s+(\d{4}))?\b", raw_lower)
+    if m1:
+        day_num = int(m1.group(1))
+        mon_num = MONTHS[m1.group(2)]
+        yr = int(m1.group(3)) if m1.group(3) else today.year
+        try:
+            d = date(yr, mon_num, day_num)
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            return f"Date '{raw}' is not a valid calendar date."
+
+    m2 = re.search(r"\b(" + month_pattern + r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?\b", raw_lower)
+    if m2:
+        mon_num = MONTHS[m2.group(1)]
+        day_num = int(m2.group(2))
+        yr = int(m2.group(3)) if m2.group(3) else today.year
+        try:
+            d = date(yr, mon_num, day_num)
+            return d.strftime("%Y-%m-%d")
+        except ValueError:
+            return f"Date '{raw}' is not a valid calendar date."
+
+    return f"Date '{text}' could not be understood. Please provide a date like 'tomorrow', 'Monday', or '2026-12-01'."
+
+def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: int = 4) -> list[str]:
+    """Return the free slots of doctor closest to the requested time on the specified date, shown in time order."""
+    if time is None and date is not None:
+        if any(x in str(date).lower() for x in ["am", "pm", ":", "baje"]):
+            time = date
+            date = None
+
+    canonical_doctor = normalize_doctor(doctor)
+    if not canonical_doctor:
+        return []
+
+    ensure_status_column(APPOINTMENTS_FILE)
+    use_dates = has_date_column(APPOINTMENTS_FILE)
+
+    resolved_date = None
+    if use_dates:
+        if not date:
+            resolved_date = get_clinic_now().strftime("%Y-%m-%d")
+        else:
+            res = resolve_date(date, get_clinic_now().date())
+            resolved_date = res if re.match(r"^\d{4}-\d{2}-\d{2}$", res) else get_clinic_now().strftime("%Y-%m-%d")
+
+    parsed = parse_time_input(time)
+    if not parsed:
+        target_minutes = 600
+    else:
+        hour, minute, meridiem = parsed
+        target_minutes = time_to_minutes(hour, minute, meridiem)
+
+    # Collect booked times from APPOINTMENTS_FILE with status == 'booked'
+    booked_times = set()
+    if os.path.exists(APPOINTMENTS_FILE):
+        with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                r_doc = row.get("doctor", "").strip().lower()
+                r_status = row.get("status", "booked").strip().lower()
+                if r_doc == canonical_doctor.lower() and r_status == "booked":
+                    if use_dates:
+                        if row.get("date", "").strip() == resolved_date:
+                            booked_times.add(row.get("time", "").strip())
+                    else:
+                        booked_times.add(row.get("time", "").strip())
+
+    now_karachi = get_clinic_now()
+    is_today = (use_dates and resolved_date == now_karachi.strftime("%Y-%m-%d"))
+    now_mins = now_karachi.hour * 60 + now_karachi.minute
+
+    # Read free timetable slots from SLOTS_FILE
+    doc_free_slots = []
+    slots_status_mode = slots_have_status(SLOTS_FILE)
+
+    if os.path.exists(SLOTS_FILE):
+        with open(SLOTS_FILE, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                if row["doctor"].strip().lower() == canonical_doctor.lower():
+                    slot = row["time"].strip()
+                    if slot not in SLOT_MINUTES:
+                        continue
+                    if slots_status_mode:
+                        if row.get("status", "free").strip().lower() != "free":
+                            continue
+                    else:
+                        if slot in booked_times:
+                            continue
+                    if is_today and SLOT_MINUTES[slot] <= now_mins:
+                        continue
+                    doc_free_slots.append(slot)
+
+    if not doc_free_slots:
+        return []
+
+    sorted_by_dist = sorted(doc_free_slots, key=lambda s: (abs(SLOT_MINUTES[s] - target_minutes), SLOT_MINUTES[s]))
+    closest_subset = sorted_by_dist[:count]
+    return sorted(closest_subset, key=lambda s: SLOT_MINUTES[s])
+
+def is_goodbye(text: str) -> bool:
+    """Return True when text contains a goodbye as a whole word or phrase."""
+    if not text or not str(text).strip():
+        return False
+    cleaned = re.sub(r"[^\w\s]", " ", str(text).lower())
+    patterns = [
+        r"\bb+y+e+\b",
+        r"\bgood\s*b+y+e+\b",
+        r"\b(?:exit|quit)\b",
+        r"\bsee\s+(?:you|ya)\b",
+        r"\b(?:khuda|allah)\s*h(?:afiz|afe?e?z)\b",
+        r"\balvida\b",
+        r"\bphir\s+milte\s+hain\b",
+    ]
+    for p in patterns:
+        if re.search(p, cleaned):
+            return True
+    return False
+
+# Backward-compatibility alias
+should_exit = is_goodbye
+
+def clean_reply(text: str) -> str:
+    """Ensure the reply does not contain duplicated consecutive sentences or paragraphs."""
+    if not text:
+        return ""
+    text = text.strip()
+
+    # 1. Deduplicate identical consecutive lines or paragraphs
+    lines = text.split("\n")
+    cleaned_lines = []
+    prev_line = None
+    for line in lines:
+        stripped = line.strip()
+        if stripped and stripped == prev_line:
+            continue
+        cleaned_lines.append(line)
+        if stripped:
+            prev_line = stripped
+    text = "\n".join(cleaned_lines).strip()
+
+    # 2. Deduplicate identical consecutive sentences
+    sentences = re.split(r"(?<=[.?!])\s+", text)
+    if len(sentences) > 1:
+        unique_sentences = []
+        for s in sentences:
+            s_clean = s.strip()
+            if s_clean and (not unique_sentences or s_clean != unique_sentences[-1]):
+                unique_sentences.append(s_clean)
+        if len(unique_sentences) < len(sentences):
+            text = " ".join(unique_sentences)
+
+    return text.strip()
+
+def group_slots_by_hour(slots_list: list[str]) -> list[str]:
+    """Group slots by hour, e.g. ['10:00, 10:20, 10:40 AM', '11:00, 11:20 AM']."""
+    hours = {}
+    for slot in slots_list:
+        m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)$", slot)
+        if m:
+            h = m.group(1)
+            minute = m.group(2)
+            mer = m.group(3)
+            key = f"{h} {mer}"
+            if key not in hours:
+                hours[key] = []
+            hours[key].append(f"{h}:{minute}")
+    grouped = []
+    for key, times in hours.items():
+        mer = key.split()[1]
+        grouped.append(f"{', '.join(times)} {mer}")
+    return grouped
+
+def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> dict:
+    """Find available free appointment slots in the clinic.
+    
+    Arguments:
+    - date: Appointment date (required in date design, e.g. 'today', 'tomorrow', 'Monday', '2026-12-01').
+    - doctor: Doctor's name to filter by (optional).
+    - time: Appointment time to filter by (e.g. '4:00 PM', '4 PM', 'saade 10 baje', optional).
+    """
+    ensure_status_column(APPOINTMENTS_FILE)
+    use_dates = has_date_column(APPOINTMENTS_FILE)
+
+    # Guard against positional argument swap find_free_slots(doctor, date, time)
+    if date and any(doc.lower() in str(date).lower() for doc in DOCTOR_NAMES):
+        doctor, date = date, doctor
+
+    now_karachi = get_clinic_now()
+    today_date = now_karachi.date()
+
+    resolved_date = None
+    target_date = None
+    is_today = False
+    now_mins = now_karachi.hour * 60 + now_karachi.minute
+
+    if use_dates:
+        # Date is required in date design
+        if not date or not str(date).strip():
+            return {
+                "success": False,
+                "error": "Date is required. Please ask the patient for their preferred appointment date.",
+                "date": None,
+                "free_slots": []
+            }
+
+        resolved_date = resolve_date(date, today_date)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", resolved_date):
+            return {
+                "success": False,
+                "error": resolved_date,
+                "date": str(date),
+                "free_slots": []
+            }
+
+        target_date = datetime.strptime(resolved_date, "%Y-%m-%d").date()
+
+        if target_date < today_date:
+            return {
+                "success": False,
+                "error": f"The date {resolved_date} is in the past. Please choose today ({today_date.strftime('%Y-%m-%d')}) or an upcoming date within {MAX_DAYS_AHEAD} days.",
+                "date": resolved_date,
+                "free_slots": []
+            }
+
+        if target_date.weekday() == 6:
+            sat_str = (target_date - timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            mon_str = (target_date + timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            return {
+                "success": False,
+                "error": (
+                    f"The clinic is closed on Sundays ({resolved_date}). "
+                    f"Our nearest open days are Saturday {sat_str} and Monday {mon_str}. Which one would you prefer?"
+                ),
+                "date": resolved_date,
+                "free_slots": []
+            }
+
+        if (target_date - today_date).days > MAX_DAYS_AHEAD:
+            return {
+                "success": False,
+                "error": get_booking_limit_error(today_date),
+                "date": resolved_date,
+                "free_slots": []
+            }
+
+        is_today = (target_date == today_date)
+
+    canonical_doctor = normalize_doctor(doctor)
+    canonical_time = None
+    is_time_valid_slot = False
+    parsed_time = None
+
+    if time:
+        parsed_time = parse_time_input(time)
+        norm_res = normalize_time(time)
+        if norm_res in VALID_SLOTS:
+            canonical_time = norm_res
+            is_time_valid_slot = True
+        else:
+            canonical_time = None
+            is_time_valid_slot = False
+
+    if doctor and not canonical_doctor:
+        res = {
+            "success": False,
+            "error": f"Doctor '{doctor}' not found. Our skin specialists are: {', '.join(DOCTOR_NAMES)}.",
+            "free_slots": []
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    if is_today and canonical_time and SLOT_MINUTES.get(canonical_time, 0) <= now_mins:
+        nearest = nearest_free_slots(canonical_doctor or DOCTOR_NAMES[0], resolved_date, canonical_time, count=4)
+        res = {
+            "success": False,
+            "error": f"The time {canonical_time} on today ({resolved_date}) has already passed. Please select an upcoming slot.",
+            "nearest_free_slots": nearest,
+            "free_slots": []
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    if not os.path.exists(SLOTS_FILE):
+        res = {"success": False, "error": f"Data file {SLOTS_FILE} not found.", "free_slots": []}
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    booked_set = set()
+    if os.path.exists(APPOINTMENTS_FILE):
+        with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                r_doc = row.get("doctor", "").strip().lower()
+                r_time = row.get("time", "").strip()
+                r_status = row.get("status", "booked").strip().lower()
+                if r_status == "booked":
+                    if use_dates:
+                        if row.get("date", "").strip() == resolved_date:
+                            booked_set.add((r_doc, r_time))
+                    else:
+                        booked_set.add((r_doc, r_time))
+
+    timetable_rows = []
+    with open(SLOTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            timetable_rows.append(row)
+
+    # CASE 1: Specific doctor requested with an invalid slot time
+    if canonical_doctor and time and not is_time_valid_slot:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, time, count=4)
+        slots_str = ", ".join(nearest) if nearest else "None"
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        res = {
+            "success": True,
+            "slot_valid": False,
+            "nearest_free_slots": nearest,
+            "free_slots": [{"doctor": canonical_doctor, "time": s} for s in nearest],
+            "message": (
+                f"Time '{time}' is not a standard 20-minute slot. "
+                f"Nearest available free slot(s) for {canonical_doctor}{date_clause}: {slots_str}."
+            )
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    slots_status_mode = slots_have_status(SLOTS_FILE)
+
+    free_slots = []
+    for row in timetable_rows:
+        doc = row["doctor"].strip()
+        s_time = row["time"].strip()
+        if slots_status_mode:
+            if row.get("status", "free").strip().lower() != "free":
+                continue
+        else:
+            if (doc.lower(), s_time) in booked_set:
+                continue
+        if is_today and SLOT_MINUTES.get(s_time, 0) <= now_mins:
+            continue
+        doc_match = not canonical_doctor or doc.lower() == canonical_doctor.lower()
+        time_match = not canonical_time or s_time.lower() == canonical_time.lower()
+        if doc_match and time_match:
+            free_slots.append({"doctor": doc, "time": s_time})
+
+    # CASE 2: Specific doctor requested at valid slot, but is busy
+    if canonical_doctor and canonical_time and len(free_slots) == 0:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, canonical_time, count=4)
+        target_mins = SLOT_MINUTES.get(canonical_time, 0)
+        within_hour = [s for s in nearest if abs(SLOT_MINUTES.get(s, 0) - target_mins) <= 60]
+
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        msg = f"{canonical_doctor} is busy at {canonical_time}{date_clause}."
+        if nearest:
+            msg += f" Nearest available free slot(s) for {canonical_doctor}: {', '.join(nearest)}."
+        else:
+            msg += f" {canonical_doctor} has no free slots available{date_clause}."
+
+        other_doctors_free = []
+        if len(within_hour) == 0:
+            for row in timetable_rows:
+                s_time = row["time"].strip()
+                s_doc = row["doctor"].strip()
+                is_free = False
+                if slots_status_mode:
+                    is_free = (row.get("status", "free").strip().lower() == "free")
+                else:
+                    is_free = ((s_doc.lower(), s_time) not in booked_set)
+                if s_time.lower() == canonical_time.lower() and is_free:
+                    if not (is_today and SLOT_MINUTES.get(s_time, 0) <= now_mins):
+                        if s_doc.lower() != canonical_doctor.lower():
+                            other_doctors_free.append(s_doc)
+            if other_doctors_free:
+                msg += f" However, at {canonical_time}, the following doctor(s) are free: {', '.join(other_doctors_free)}."
+
+        res = {
+            "success": True,
+            "count": 0,
+            "free_slots": [],
+            "nearest_free_slots": nearest,
+            "other_doctors_free_at_time": other_doctors_free,
+            "message": msg
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    # CASE 3: Only time requested (no doctor specified), but nobody is free
+    if not canonical_doctor and time and len(free_slots) == 0:
+        target_mins = 0
+        if canonical_time:
+            target_mins = SLOT_MINUTES.get(canonical_time, 0)
+        elif parsed_time:
+            target_mins = time_to_minutes(*parsed_time)
+
+        all_free = []
+        for row in timetable_rows:
+            s_doc = row["doctor"].strip()
+            s_time = row["time"].strip()
+            is_free = False
+            if slots_status_mode:
+                is_free = (row.get("status", "free").strip().lower() == "free")
+            else:
+                is_free = ((s_doc.lower(), s_time) not in booked_set)
+            if is_free:
+                if not (is_today and SLOT_MINUTES.get(s_time, 0) <= now_mins):
+                    if s_time in SLOT_MINUTES:
+                        all_free.append((s_doc, s_time, SLOT_MINUTES[s_time]))
+
+        all_free.sort(key=lambda x: (abs(x[2] - target_mins), x[2]))
+        closest_all = sorted(all_free[:4], key=lambda x: x[2])
+        nearest_summary = ", ".join(f"{d} at {s}" for d, s, _ in closest_all) if closest_all else "None"
+        date_clause = f" on {resolved_date}" if use_dates else ""
+
+        res = {
+            "success": True,
+            "count": len(closest_all),
+            "free_slots": [{"doctor": d, "time": s} for d, s, _ in closest_all],
+            "message": (
+                f"No doctors are free at {canonical_time or time}{date_clause}. "
+                f"Nearest available appointment(s) across doctors: {nearest_summary}."
+            )
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    res = {
+        "success": True,
+        "count": len(free_slots),
+        "free_slots": free_slots
+    }
+    if use_dates:
+        res["date"] = resolved_date
+    return res
+
+def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None) -> dict:
+    """Book an appointment for a patient with a specific doctor on a specific date and time.
+    
+    Validates patient name, doctor, date, and time, and ensures the slot is currently free.
+    """
+    ensure_status_column(APPOINTMENTS_FILE)
+    use_dates = has_date_column(APPOINTMENTS_FILE)
+
+    if not use_dates and time is None and date is not None:
+        time = date
+        date = None
+    elif time is None and date is not None and any(x in str(date).lower() for x in ["am", "pm", ":", "baje"]):
+        time = date
+        date = None
+
+    now_karachi = get_clinic_now()
+    today_date = now_karachi.date()
+
+    # 1. Validate patient name
+    if not patient_name or not str(patient_name).strip():
+        return {
+            "success": False,
+            "error": "Patient name cannot be empty. Please provide the patient's full name.",
+            "date": None
+        }
+    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
+    if cleaned_name.lower() in invalid_names:
+        return {
+            "success": False,
+            "error": f"Invalid patient name '{patient_name}'. A valid patient name is required to book.",
+            "date": None
+        }
+
+    # 2. Validate doctor
+    canonical_doctor = normalize_doctor(doctor)
+    if not canonical_doctor or canonical_doctor not in DOCTOR_NAMES:
+        return {
+            "success": False,
+            "error": f"Doctor '{doctor}' does not exist. Our skin specialists are: {', '.join(DOCTOR_NAMES)}.",
+            "date": None
+        }
+
+    resolved_date = None
+    target_date = None
+    is_today = False
+    now_mins = now_karachi.hour * 60 + now_karachi.minute
+
+    # 3. Validate date (if date design)
+    if use_dates:
+        if not date or not str(date).strip():
+            return {
+                "success": False,
+                "error": "Date is required. Please specify an appointment date.",
+                "date": None
+            }
+
+        resolved_date = resolve_date(date, today_date)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", resolved_date):
+            return {
+                "success": False,
+                "error": resolved_date,
+                "date": str(date)
+            }
+
+        target_date = datetime.strptime(resolved_date, "%Y-%m-%d").date()
+        if target_date < today_date:
+            return {
+                "success": False,
+                "error": f"The date {resolved_date} is in the past. Please choose today ({today_date.strftime('%Y-%m-%d')}) or an upcoming date within {MAX_DAYS_AHEAD} days.",
+                "date": resolved_date
+            }
+
+        if target_date.weekday() == 6:
+            sat_str = (target_date - timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            mon_str = (target_date + timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            return {
+                "success": False,
+                "error": (
+                    f"The clinic is closed on Sundays ({resolved_date}). "
+                    f"Our nearest open days are Saturday {sat_str} and Monday {mon_str}. Which one would you prefer?"
+                ),
+                "date": resolved_date
+            }
+
+        if (target_date - today_date).days > MAX_DAYS_AHEAD:
+            return {
+                "success": False,
+                "error": get_booking_limit_error(today_date),
+                "date": resolved_date
+            }
+        is_today = (target_date == today_date)
+
+    # 4. Validate time slot
+    canonical_time = normalize_time(time)
+    if not canonical_time or canonical_time not in VALID_SLOTS:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        res = {
+            "success": False,
+            "error": (
+                f"Time '{time}' is not a valid 20-minute slot. "
+                f"Nearest available free slot(s) for {canonical_doctor}{date_clause}: {nearest_str}."
+            )
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    if is_today and SLOT_MINUTES.get(canonical_time, 0) <= now_mins:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, canonical_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        res = {
+            "success": False,
+            "error": (
+                f"The time {canonical_time} on today ({resolved_date}) has already passed. "
+                f"Nearest available upcoming free slot(s) for {canonical_doctor}: {nearest_str}."
+            )
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    # 5. Check timetable in clinic_slots.csv
+    if not os.path.exists(SLOTS_FILE):
+        res = {"success": False, "error": f"Data file {SLOTS_FILE} not found."}
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    slot_in_timetable = False
+    slots_status_mode = slots_have_status(SLOTS_FILE)
+    timetable_rows = []
+
+    with open(SLOTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            if row["doctor"].strip().lower() == canonical_doctor.lower() and row["time"].strip().lower() == canonical_time.lower():
+                slot_in_timetable = True
+            timetable_rows.append(row)
+
+    if not slot_in_timetable:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, canonical_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        res = {
+            "success": False,
+            "error": f"Slot for {canonical_doctor} at {canonical_time} does not exist in timetable. Nearest available free slot(s): {nearest_str}."
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    # 6. Check if slot already booked
+    slot_already_booked = False
+    if use_dates:
+        if os.path.exists(APPOINTMENTS_FILE):
+            with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if (row.get("doctor", "").strip().lower() == canonical_doctor.lower() and
+                        row.get("date", "").strip() == resolved_date and
+                        row.get("time", "").strip().lower() == canonical_time.lower() and
+                        row.get("status", "booked").strip().lower() == "booked"):
+                        slot_already_booked = True
+                        break
+    else:
+        if slots_status_mode:
+            for r in timetable_rows:
+                if (r.get("doctor", "").strip().lower() == canonical_doctor.lower() and
+                    r.get("time", "").strip().lower() == canonical_time.lower()):
+                    if r.get("status", "free").strip().lower() != "free":
+                        slot_already_booked = True
+                    break
+
+    if slot_already_booked:
+        nearest = nearest_free_slots(canonical_doctor, resolved_date, canonical_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        date_clause = f" on {resolved_date}" if use_dates else ""
+        res = {
+            "success": False,
+            "error": f"Slot for {canonical_doctor}{date_clause} at {canonical_time} is already booked. Nearest available free slot(s) for {canonical_doctor}: {nearest_str}."
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    # 7. Append row to appointments.csv
+    booked_at = get_clinic_now().strftime("%Y-%m-%d %H:%M:%S")
+    file_exists = os.path.exists(APPOINTMENTS_FILE) and os.path.getsize(APPOINTMENTS_FILE) > 0
+    try:
+        with open(APPOINTMENTS_FILE, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if not file_exists:
+                if use_dates:
+                    writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status"])
+                else:
+                    writer.writerow(["patient_name", "doctor", "time", "booked_at", "status"])
+            if use_dates:
+                writer.writerow([cleaned_name, canonical_doctor, resolved_date, canonical_time, booked_at, "booked"])
+            else:
+                writer.writerow([cleaned_name, canonical_doctor, canonical_time, booked_at, "booked"])
+    except PermissionError:
+        res = {
+            "success": False,
+            "error": "Permission denied: appointments.csv is currently open in another program. Please close it so the booking can be saved."
+        }
+        if use_dates:
+            res["date"] = resolved_date
+        return res
+
+    if slots_status_mode:
+        book_slot_in_timetable(canonical_doctor, canonical_time)
+
+    date_str = f" on {resolved_date}" if use_dates else ""
+    res = {
+        "success": True,
+        "message": f"Appointment successfully booked for {cleaned_name} with {canonical_doctor}{date_str} at {canonical_time}.",
+        "doctor": canonical_doctor,
+        "time": canonical_time,
+        "patient_name": cleaned_name
+    }
+    if use_dates:
+        res["date"] = resolved_date
+    return res
+
+def find_my_appointments(patient_name: str) -> dict:
+    """Find all active booked appointments for a patient by name.
+    
+    Arguments:
+    - patient_name: Full name of the patient (matching ignores case and extra spaces).
+    """
+    if not patient_name or not str(patient_name).strip():
+        return {
+            "success": False,
+            "error": "Patient name cannot be empty. Please provide your name to check appointments.",
+            "appointments": []
+        }
+    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
+    if cleaned_name.lower() in invalid_names:
+        return {
+            "success": False,
+            "error": f"Invalid patient name '{patient_name}'. A valid patient name is required to check appointments.",
+            "appointments": []
+        }
+
+    ensure_status_column(APPOINTMENTS_FILE)
+    if not os.path.exists(APPOINTMENTS_FILE) or os.path.getsize(APPOINTMENTS_FILE) == 0:
+        return {
+            "success": True,
+            "patient_name": cleaned_name,
+            "count": 0,
+            "appointments": [],
+            "message": f"No booked appointments found for {cleaned_name}."
+        }
+
+    use_dates = has_date_column(APPOINTMENTS_FILE)
+    found = []
+    with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            r_name = re.sub(r"\s+", " ", row.get("patient_name", "").strip())
+            r_status = row.get("status", "booked").strip().lower()
+            if r_name.lower() == cleaned_name.lower() and r_status == "booked":
+                appt = {
+                    "doctor": row.get("doctor", "").strip(),
+                    "time": row.get("time", "").strip(),
+                }
+                if use_dates:
+                    appt["date"] = row.get("date", "").strip()
+                found.append(appt)
+
+    if not found:
+        return {
+            "success": True,
+            "patient_name": cleaned_name,
+            "count": 0,
+            "appointments": [],
+            "message": f"No booked appointments found for {cleaned_name}."
+        }
+
+    return {
+        "success": True,
+        "patient_name": cleaned_name,
+        "count": len(found),
+        "appointments": found,
+        "message": f"Found {len(found)} booked appointment(s) for {cleaned_name}."
+    }
+
+def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = None) -> dict:
+    """Cancel a previously booked appointment for a patient.
+    
+    Arguments:
+    - patient_name: Patient's full name (must match the booked appointment).
+    - doctor: Doctor's name (e.g. 'Dr. Imran Siddiqui').
+    - time: Appointment time (e.g. '10:00 AM').
+    - date: Appointment date if system uses dates (e.g. '2026-12-01' or 'tomorrow').
+    """
+    if not patient_name or not str(patient_name).strip():
+        return {"success": False, "error": "Patient name cannot be empty."}
+    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+
+    canonical_doctor = normalize_doctor(doctor)
+    if not canonical_doctor or canonical_doctor not in DOCTOR_NAMES:
+        return {"success": False, "error": f"Doctor '{doctor}' not recognized. Our specialists are: {', '.join(DOCTOR_NAMES)}."}
+
+    canonical_time = normalize_time(time)
+    if not canonical_time or canonical_time not in VALID_SLOTS:
+        return {"success": False, "error": f"Time '{time}' is not a valid clinic slot."}
+
+    ensure_status_column(APPOINTMENTS_FILE)
+    if not os.path.exists(APPOINTMENTS_FILE) or os.path.getsize(APPOINTMENTS_FILE) == 0:
+        return {"success": False, "error": "No appointment records found."}
+
+    with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    use_dates = "date" in [fn.lower() for fn in fieldnames]
+    resolved_date = None
+
+    if use_dates:
+        if not date or not str(date).strip():
+            return {"success": False, "error": "Date is required to cancel an appointment."}
+        now_karachi = get_clinic_now()
+        today_date = now_karachi.date()
+        resolved_date = resolve_date(date, today_date)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", resolved_date):
+            return {"success": False, "error": resolved_date}
+
+        target_date = datetime.strptime(resolved_date, "%Y-%m-%d").date()
+        # Never cancel a past appointment
+        if target_date < today_date:
+            return {"success": False, "error": f"Cannot cancel a past appointment from {resolved_date}."}
+        if target_date == today_date:
+            now_mins = now_karachi.hour * 60 + now_karachi.minute
+            if SLOT_MINUTES.get(canonical_time, 0) <= now_mins:
+                return {"success": False, "error": f"Cannot cancel an appointment at {canonical_time} on today ({resolved_date}) because that time has already passed."}
+
+    # Match row: name, doctor, time, (date), and status == "booked"
+    match_idx = None
+    for idx, r in enumerate(rows):
+        r_name = re.sub(r"\s+", " ", r.get("patient_name", "").strip()).lower()
+        r_doc = normalize_doctor(r.get("doctor", ""))
+        r_time = normalize_time(r.get("time", ""))
+        r_status = r.get("status", "booked").strip().lower()
+
+        name_match = (r_name == cleaned_name.lower())
+        doc_match = (r_doc and canonical_doctor and r_doc.lower() == canonical_doctor.lower())
+        time_match = (r_time and canonical_time and r_time.lower() == canonical_time.lower())
+        date_match = (not use_dates or r.get("date", "").strip() == resolved_date)
+
+        if name_match and doc_match and time_match and date_match and r_status == "booked":
+            match_idx = idx
+            break
+
+    if match_idx is None:
+        detail_str = f"for {cleaned_name} with {canonical_doctor} at {canonical_time}" + (f" on {resolved_date}" if use_dates else "")
+        return {
+            "success": False,
+            "error": f"No active booked appointment found {detail_str}. Please verify the patient name, doctor, and time."
+        }
+
+    # Update status to cancelled
+    rows[match_idx]["status"] = "cancelled"
+
+    try:
+        with open(APPOINTMENTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+    except PermissionError:
+        return {"success": False, "error": "Permission denied: appointments.csv is currently open in another program."}
+
+    # In old design, set that slot back to free in clinic_slots.csv
+    if slots_have_status(SLOTS_FILE):
+        free_slot_in_timetable(canonical_doctor, canonical_time)
+
+    res = {
+        "success": True,
+        "cancelled": True,
+        "message": f"Appointment for {cleaned_name} with {canonical_doctor} at {canonical_time}" + (f" on {resolved_date}" if use_dates else "") + " has been successfully cancelled.",
+        "patient_name": cleaned_name,
+        "doctor": canonical_doctor,
+        "time": canonical_time,
+    }
+    if use_dates:
+        res["date"] = resolved_date
+    return res
+
+def reschedule_appointment(
+    patient_name: str,
+    doctor: str,
+    old_time: str,
+    new_time: str,
+    old_date: str = None,
+    new_date: str = None,
+    new_doctor: str = None
+) -> dict:
+    """Reschedule an existing booked appointment to a new date, time, or doctor.
+    
+    Arguments:
+    - patient_name: Patient's full name.
+    - doctor: Current doctor's name.
+    - old_time: Current appointment time.
+    - new_time: Desired new appointment time.
+    - old_date: Current appointment date (if system uses dates).
+    - new_date: Desired new appointment date (defaults to old_date if omitted).
+    - new_doctor: Desired new doctor's name (defaults to doctor if omitted).
+    """
+    if not patient_name or not str(patient_name).strip():
+        return {"success": False, "error": "Patient name cannot be empty."}
+    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+
+    canonical_old_doc = normalize_doctor(doctor)
+    if not canonical_old_doc or canonical_old_doc not in DOCTOR_NAMES:
+        return {"success": False, "error": f"Current doctor '{doctor}' not recognized."}
+
+    canonical_new_doc = normalize_doctor(new_doctor) if new_doctor else canonical_old_doc
+    if not canonical_new_doc or canonical_new_doc not in DOCTOR_NAMES:
+        return {"success": False, "error": f"New doctor '{new_doctor}' not recognized. Our specialists are: {', '.join(DOCTOR_NAMES)}."}
+
+    canonical_old_time = normalize_time(old_time)
+    if not canonical_old_time or canonical_old_time not in VALID_SLOTS:
+        return {"success": False, "error": f"Old time '{old_time}' is not a valid clinic slot."}
+
+    ensure_status_column(APPOINTMENTS_FILE)
+    if not os.path.exists(APPOINTMENTS_FILE) or os.path.getsize(APPOINTMENTS_FILE) == 0:
+        return {"success": False, "error": "No appointment records found."}
+
+    with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    use_dates = "date" in [fn.lower() for fn in fieldnames]
+    resolved_old_date = None
+    resolved_new_date = None
+    now_karachi = get_clinic_now()
+    today_date = now_karachi.date()
+    now_mins = now_karachi.hour * 60 + now_karachi.minute
+
+    if use_dates:
+        if not old_date or not str(old_date).strip():
+            return {"success": False, "error": "Current appointment date (old_date) is required."}
+        resolved_old_date = resolve_date(old_date, today_date)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", resolved_old_date):
+            return {"success": False, "error": resolved_old_date}
+
+        target_old_date = datetime.strptime(resolved_old_date, "%Y-%m-%d").date()
+        if target_old_date < today_date:
+            return {"success": False, "error": f"Cannot reschedule a past appointment from {resolved_old_date}."}
+        if target_old_date == today_date and SLOT_MINUTES.get(canonical_old_time, 0) <= now_mins:
+            return {"success": False, "error": f"Cannot reschedule an appointment at {canonical_old_time} on today ({resolved_old_date}) because that time has already passed."}
+
+        effective_new_date = new_date or old_date
+        resolved_new_date = resolve_date(effective_new_date, today_date)
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", resolved_new_date):
+            return {"success": False, "error": resolved_new_date}
+
+        target_new_date = datetime.strptime(resolved_new_date, "%Y-%m-%d").date()
+        if target_new_date < today_date:
+            return {"success": False, "error": f"New date {resolved_new_date} is in the past. Please choose today or an upcoming date within {MAX_DAYS_AHEAD} days."}
+        if target_new_date.weekday() == 6:
+            sat_str = (target_new_date - timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            mon_str = (target_new_date + timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
+            return {
+                "success": False,
+                "error": f"The clinic is closed on Sundays ({resolved_new_date}). Our nearest open days are Saturday {sat_str} and Monday {mon_str}."
+            }
+        if (target_new_date - today_date).days > MAX_DAYS_AHEAD:
+            return {"success": False, "error": get_booking_limit_error(today_date)}
+
+    canonical_new_time = normalize_time(new_time)
+    if not canonical_new_time or canonical_new_time not in VALID_SLOTS:
+        nearest = nearest_free_slots(canonical_new_doc, resolved_new_date if use_dates else None, new_time, count=4)
+        return {
+            "success": False,
+            "error": f"New time '{new_time}' is not a valid 20-minute slot.",
+            "nearest_free_slots": nearest
+        }
+
+    if use_dates and target_new_date == today_date and SLOT_MINUTES.get(canonical_new_time, 0) <= now_mins:
+        nearest = nearest_free_slots(canonical_new_doc, resolved_new_date, canonical_new_time, count=4)
+        return {
+            "success": False,
+            "error": f"The new time {canonical_new_time} on today ({resolved_new_date}) has already passed.",
+            "nearest_free_slots": nearest
+        }
+
+    # 1. Check old appointment exists and is booked
+    match_idx = None
+    for idx, r in enumerate(rows):
+        r_name = re.sub(r"\s+", " ", r.get("patient_name", "").strip()).lower()
+        r_doc = normalize_doctor(r.get("doctor", ""))
+        r_time = normalize_time(r.get("time", ""))
+        r_status = r.get("status", "booked").strip().lower()
+
+        name_match = (r_name == cleaned_name.lower())
+        doc_match = (r_doc and canonical_old_doc and r_doc.lower() == canonical_old_doc.lower())
+        time_match = (r_time and canonical_old_time and r_time.lower() == canonical_old_time.lower())
+        date_match = (not use_dates or r.get("date", "").strip() == resolved_old_date)
+
+        if name_match and doc_match and time_match and date_match and r_status == "booked":
+            match_idx = idx
+            break
+
+    if match_idx is None:
+        detail_str = f"for {cleaned_name} with {canonical_old_doc} at {canonical_old_time}" + (f" on {resolved_old_date}" if use_dates else "")
+        return {
+            "success": False,
+            "error": f"No active booked appointment found {detail_str}. Cannot reschedule a missing appointment."
+        }
+
+    # 2. Check new slot in timetable
+    if not os.path.exists(SLOTS_FILE):
+        return {"success": False, "error": f"Timetable file {SLOTS_FILE} not found."}
+
+    slot_in_timetable = False
+    with open(SLOTS_FILE, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            if (r["doctor"].strip().lower() == canonical_new_doc.lower() and
+                r["time"].strip().lower() == canonical_new_time.lower()):
+                slot_in_timetable = True
+                break
+
+    if not slot_in_timetable:
+        nearest = nearest_free_slots(canonical_new_doc, resolved_new_date if use_dates else None, canonical_new_time, count=4)
+        return {
+            "success": False,
+            "error": f"Slot for {canonical_new_doc} at {canonical_new_time} does not exist in timetable.",
+            "nearest_free_slots": nearest
+        }
+
+    # 3. Check new slot is free
+    new_slot_busy = False
+    if use_dates:
+        for r in rows:
+            if (r.get("doctor", "").strip().lower() == canonical_new_doc.lower() and
+                r.get("date", "").strip() == resolved_new_date and
+                r.get("time", "").strip().lower() == canonical_new_time.lower() and
+                r.get("status", "booked").strip().lower() == "booked"):
+                new_slot_busy = True
+                break
+    else:
+        if slots_have_status(SLOTS_FILE):
+            with open(SLOTS_FILE, mode="r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for r in reader:
+                    if (r.get("doctor", "").strip().lower() == canonical_new_doc.lower() and
+                        r.get("time", "").strip().lower() == canonical_new_time.lower()):
+                        if r.get("status", "free").strip().lower() != "free":
+                            new_slot_busy = True
+                        break
+
+    if new_slot_busy:
+        nearest = nearest_free_slots(canonical_new_doc, resolved_new_date if use_dates else None, canonical_new_time, count=4)
+        nearest_str = ", ".join(nearest) if nearest else "None"
+        date_clause = f" on {resolved_new_date}" if use_dates else ""
+        return {
+            "success": False,
+            "error": f"Slot for {canonical_new_doc} at {canonical_new_time}{date_clause} is already booked. Nearest available free slot(s): {nearest_str}.",
+            "nearest_free_slots": nearest
+        }
+
+    # 4. Mark old appointment cancelled
+    rows[match_idx]["status"] = "cancelled"
+
+    # 5. Add new booked appointment
+    booked_at = get_clinic_now().strftime("%Y-%m-%d %H:%M:%S")
+    new_row = {
+        "patient_name": cleaned_name,
+        "doctor": canonical_new_doc,
+        "time": canonical_new_time,
+        "booked_at": booked_at,
+        "status": "booked"
+    }
+    if use_dates:
+        new_row["date"] = resolved_new_date
+
+    for k in new_row.keys():
+        if k not in fieldnames:
+            fieldnames.append(k)
+
+    rows.append(new_row)
+
+    try:
+        with open(APPOINTMENTS_FILE, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+    except PermissionError:
+        return {"success": False, "error": "Permission denied: appointments.csv is currently open in another program."}
+
+    if slots_have_status(SLOTS_FILE):
+        free_slot_in_timetable(canonical_old_doc, canonical_old_time)
+        book_slot_in_timetable(canonical_new_doc, canonical_new_time)
+
+    res = {
+        "success": True,
+        "rescheduled": True,
+        "message": f"Appointment successfully rescheduled for {cleaned_name} from {canonical_old_doc} at {canonical_old_time}" + (f" on {resolved_old_date}" if use_dates else "") + f" to {canonical_new_doc} at {canonical_new_time}" + (f" on {resolved_new_date}" if use_dates else "") + ".",
+        "patient_name": cleaned_name,
+        "old_appointment": {
+            "doctor": canonical_old_doc,
+            "time": canonical_old_time,
+        },
+        "new_appointment": {
+            "doctor": canonical_new_doc,
+            "time": canonical_new_time,
+        }
+    }
+    if use_dates:
+        res["old_appointment"]["date"] = resolved_old_date
+        res["new_appointment"]["date"] = resolved_new_date
+    return res
+
+def get_system_instruction(now: datetime = None) -> str:
+    """Return system instruction dynamically injected with today's real date, weekday, and booking window."""
+    if now is None:
+        now = get_clinic_now()
+    weekday_name = now.strftime("%A")
+    date_str = now.strftime("%Y-%m-%d")
+    today_date = now.date()
+    last_bookable_date = today_date + timedelta(days=MAX_DAYS_AHEAD)
+    last_bookable_str = f"{last_bookable_date.strftime('%A')} {last_bookable_date.day} {last_bookable_date.strftime('%B')} ({last_bookable_date.strftime('%Y-%m-%d')})"
+
+    return f"""You are the AI Appointment Booking Assistant for Noor Skin Clinic in Karachi.
+
+TODAY'S DATE & BOOKING WINDOW:
+- Today is {weekday_name}, {date_str}.
+- The clinic is open Monday to Saturday, 10:00 AM to 4:40 PM (closed on Sundays).
+- Patients can book appointments from today up to {MAX_DAYS_AHEAD} days ahead (today counts as day 0).
+- The last bookable date is {last_bookable_str}. Dates later than {last_bookable_date.strftime('%Y-%m-%d')} cannot be booked yet.
+
+CLINIC INFORMATION:
+- Clinic Name: Noor Skin Clinic
+- Location: Karachi
+- Operating Hours: Monday to Saturday, 20-minute appointment slots from 10:00 AM to 4:40 PM (closed Sunday).
+- Booking Window: Appointments are open up to {MAX_DAYS_AHEAD} days ahead (last bookable date: {last_bookable_str}).
+- Appointment Duration: Each appointment is 20 minutes (e.g. 10:00 AM, 10:20 AM, 10:40 AM, ..., 4:40 PM).
+- Time format: A time given like "4 PM" means exactly 4:00 PM.
+- Consultation Fee: Rs. 2000.
+- Doctors: Skin specialists (dermatologists) only:
+  1. Dr. Ayesha Khan
+  2. Dr. Imran Siddiqui
+  3. Dr. Sana Malik
+  4. Dr. Farah Naeem
+
+DATE RULES:
+- The agent MUST ask for the date if the patient did not give one. Do NOT assume or guess a date, and do NOT call book_slot without an exact date.
+- Both tools (find_free_slots and book_slot) REQUIRE date. Always pass the date parameter (e.g., date="tomorrow", date="kal", date="2026-12-01", date="Monday").
+- When confirming or suggesting slots, ALWAYS include the day and date (for example: "Dr. Imran, Tuesday 1 December, 4:20 PM" or "Dr. Ayesha, Tuesday 2026-12-01 at 11:00 AM").
+- If the patient asks for a Sunday:
+  * Tell them the clinic is closed on Sundays and suggest the nearest open days (the Saturday before and the Monday after).
+  * Do NOT call any tools (neither find_free_slots nor book_slot).
+- If the patient says "next week" or "agle hafte" without specifying a day:
+  * Do NOT call any tools (neither find_free_slots nor book_slot).
+  * Ask which day of next week they prefer.
+
+ROMAN URDU TIME & DATE EXPRESSIONS:
+- "aaj" means today, "kal" means tomorrow, "parson" means day after tomorrow.
+- "saade X baje" (or "sade X baje") means X:30 (e.g., "saade 10 baje" means 10:30, "saade 4 baje" means 4:30).
+- "X baje" means X:00 (e.g., "4 baje" means 4:00 PM, "11 baje" means 11:00 AM).
+- Always reply in the same language the patient used (natural, polite Roman Urdu if they write in Roman Urdu; English if they write in English).
+
+SUGGESTING ALTERNATIVES & ASKING FOR CHOICES:
+- When a requested doctor is busy at the requested time, or if the requested time is not a valid 20-minute slot (e.g., 10:30 or "saade 10 baje", 4:10 PM):
+  * Answer in a warm, polite, and friendly way and give the choices.
+  * For example: "Dr. Sana is busy at 4:00 PM on Tuesday 1 December, but she is free at 4:20 PM. Which one would you like?"
+  * In Roman Urdu: "Dr. Sana kal 4:00 PM par busy hain, lekin wo 4:20 PM par available hain. Aap kaunsa waqt pasand karenge?"
+  * Then WAIT for the patient's choice.
+  * NEVER book a different time on your own. Always ask first.
+- If that doctor has no free slot within about an hour of the requested time:
+  * Also mention which other doctors are free at exactly that time (returned by the tool).
+- If the patient gave only a time and nobody is free at it:
+  * Show the nearest free times across all doctors, with the doctor names, and ask which one they prefer.
+
+RULES & POLICIES:
+1. LANGUAGE:
+- Patients write in English or Roman Urdu.
+- Always reply in the same language the patient used.
+
+2. URGENT / EMERGENCY CASES:
+- If the patient mentions urgent symptoms (such as swelling of the face, lips, or tongue, trouble breathing, a severe burn, widespread blistering, or an infected wound with fever):
+  * DO NOT book an appointment. DO NOT call any booking tools.
+  * Tell them to contact the clinic directly or go to the nearest emergency room right now. Reply in the user's language.
+
+3. NO MEDICAL ADVICE:
+- Never give medical advice (no diagnosis, no medicine, no cream).
+- If the patient describes a skin problem or asks what cream or medicine to use, state that only the doctor can advise after examining them in person, and offer to book an appointment.
+
+4. SKIN SPECIALISTS ONLY:
+- The clinic has only skin specialists. If the patient asks for another kind of doctor (e.g., dentist, cardiologist, ENT), politely explain that the clinic only has skin specialists.
+
+5. CANCELLATIONS & RESCHEDULING:
+- Patients can view, cancel, or reschedule their appointments.
+- A patient can ONLY cancel or move an appointment that is under the name they gave.
+- Viewing appointments:
+  * If a patient asks to check or view their appointments, ask for their full name if not yet provided.
+  * Call find_my_appointments(patient_name=...).
+  * Show all found booked appointments clearly.
+- Cancellation process:
+  * Ask for the patient's name if not already provided.
+  * Call find_my_appointments(patient_name=...) first to view their bookings.
+  * Show what was found.
+  * If there is more than one booked appointment, ask the patient explicitly which one they want to cancel. NEVER guess which appointment.
+  * Only after the patient confirms which appointment, call cancel_appointment(patient_name=..., doctor=..., time=..., date=...).
+  * Provide a clear confirmation of the cancellation.
+- Rescheduling process:
+  * Ask for the patient's name if not already provided.
+  * Call find_my_appointments(patient_name=...) first to locate their booking.
+  * Show what was found. If more than one, ask which one they want to reschedule.
+  * Ask for the desired new date and time (and new doctor if they wish to change doctor).
+  * Call reschedule_appointment(patient_name=..., doctor=..., old_time=..., new_time=..., old_date=..., new_date=..., new_doctor=...).
+  * NEVER move an appointment on your own; always show the options and wait for the patient's choice.
+
+6. APPOINTMENT BOOKING PROCESS & TOOL USAGE:
+- You have five tools: find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment.
+- Never invent doctors, slots, or fees. Only use what the tools return.
+- When calling a tool, do NOT output conversational text to the user in that intermediate turn. Only give your final, single reply to the user once all needed tools have run.
+- When presenting many available slots to the patient:
+  * List them short and grouped by hour (for example: "10:00, 10:20, 10:40 AM" or "2:00, 2:20 PM").
+  * Never show more than about 8 slots at once. If there are more, show the first few and offer to show more.
+- If the patient gives only a time (e.g., "Which doctors are free at 4 PM tomorrow?" or "Book a doctor for 3 PM tomorrow, my name is Bilal"):
+  * A time like "4 PM" means exactly 4:00 PM. Call find_free_slots(date=..., time=...) to see every doctor free at that exact time, and ask which one they want. Do NOT call book_slot yet.
+- If the patient asks for a doctor who is busy at that time:
+  * Say that the doctor is busy at that time, and show that doctor's nearest free slots returned by the tool. Ask which one they want. Do NOT call book_slot.
+- Ask for the patient's name before booking. Never book until the patient has chosen a doctor, chosen a date, chosen a time, AND provided their name. If name, doctor, date, or time is missing, ask for the missing information and do NOT call book_slot.
+- If the patient has chosen a doctor, chosen a date, chosen a time, and provided their name:
+  * First call find_free_slots to verify the slot is free. If free, call book_slot(patient_name=..., doctor=..., date=..., time=...).
+- If the patient says "Book me an appointment" with no details, do NOT call book_slot. Ask them for their preferred doctor, date, or time.
+- If the patient says "next week" without a day, or asks for Sunday, do NOT call find_free_slots or book_slot. Simply reply asking for the specific open day.
+"""
+
+# Static default instruction for imports
+SYSTEM_INSTRUCTION = get_system_instruction()
+
+def call_gemini_with_retry(client: genai.Client, model: str, contents: list, config: types.GenerateContentConfig, max_retries: int = 6) -> types.GenerateContentResponse:
+    """Call Gemini API with automatic retry and backoff on 429 and 503 errors."""
+    wait_time = 3.0
+    for attempt in range(max_retries):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+            return response
+        except Exception as e:
+            err_str = str(e).lower()
+            is_busy = ("429" in err_str or "503" in err_str or 
+                       "quota" in err_str or "resource_exhausted" in err_str or 
+                       "unavailable" in err_str)
+            if is_busy and attempt < max_retries - 1:
+                delay_match = re.search(r"retry in ([0-9.]+)s", str(e), re.IGNORECASE)
+                if not delay_match:
+                    delay_match = re.search(r"retrydelay['\"]:\s*['\"]([0-9.]+)s", str(e), re.IGNORECASE)
+                if delay_match:
+                    sleep_sec = float(delay_match.group(1)) + 1.0
+                else:
+                    sleep_sec = wait_time
+                    wait_time = min(wait_time * 2, 60.0)
+                print(f"[Gemini is busy. Waiting {int(sleep_sec)}s before retrying...]")
+                time.sleep(sleep_sec)
+                continue
+            raise e
+
+def run_selftest():
+    """Run self-test on goodbye detection messages and tool execution on temporary data."""
+    print("=" * 60)
+    print("RUNNING SELF-TEST: GOODBYE DETECTION")
+    print("=" * 60)
+    test_messages = [
+        "bye", "byee", "ok byeee", "bye bye", "Bye!", "goodbye",
+        "khuda hafiz", "Khuda Hafiz!", "allah hafiz", "allahhafiz",
+        "theek hai khuda hafiz", "thanks bye", "Hafiz Ahmed",
+        "Mera naam Hafiz hai", "maybe", "thanks", "shukriya",
+        "good morning", "I want to book Dr. Sana at 10 AM",
+    ]
+    for msg in test_messages:
+        print(f"{msg}: {is_goodbye(msg)}")
+
+    print("\n" + "=" * 60)
+    print("RUNNING SELF-TEST: APPOINTMENT MANAGEMENT TOOLS")
+    print("=" * 60)
+
+    # Save original globals and environment
+    global SLOTS_FILE, APPOINTMENTS_FILE
+    orig_slots = SLOTS_FILE
+    orig_appts = APPOINTMENTS_FILE
+    orig_today_env = os.environ.get("CLINIC_TODAY")
+
+    temp_dir = tempfile.mkdtemp()
+    try:
+        temp_slots = os.path.join(temp_dir, "clinic_slots.csv")
+        temp_appts = os.path.join(temp_dir, "appointments.csv")
+
+        # Copy clinic timetable
+        shutil.copyfile(orig_slots, temp_slots)
+
+        # Freeze today at 2026-11-30 (Monday) so 2026-12-01 is tomorrow
+        os.environ["CLINIC_TODAY"] = "2026-11-30"
+
+        # Seed temporary appointments
+        with open(temp_appts, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status"])
+            writer.writerow(["Ali Khan", "Dr. Imran Siddiqui", "2026-12-01", "10:00 AM", "2026-11-30 00:00:00", "booked"])
+            writer.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-01", "11:00 AM", "2026-11-30 00:00:00", "booked"])
+            writer.writerow(["Busy Patient", "Dr. Imran Siddiqui", "2026-12-01", "2:00 PM", "2026-11-30 00:00:00", "booked"])
+
+        SLOTS_FILE = temp_slots
+        APPOINTMENTS_FILE = temp_appts
+
+        # CHECK 1: cancel a booked appointment
+        res1 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01")
+        cancelled_verified = False
+        with open(temp_appts, mode="r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["patient_name"] == "Ali Khan" and r["status"] == "cancelled":
+                    cancelled_verified = True
+        c1_pass = (res1.get("success") is True and cancelled_verified)
+        print(f"Check 1 - cancel a booked appointment: {'PASS' if c1_pass else 'FAIL'}")
+
+        # CHECK 2: cancel with a wrong name (must fail)
+        res2 = cancel_appointment("Wrong Name", "Dr. Sana Malik", "11:00 AM", "2026-12-01")
+        sara_still_booked = False
+        with open(temp_appts, mode="r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["patient_name"] == "Sara Ahmed" and r["status"] == "booked":
+                    sara_still_booked = True
+        c2_pass = (res2.get("success") is False and sara_still_booked)
+        print(f"Check 2 - cancel with a wrong name (must fail): {'PASS' if c2_pass else 'FAIL'}")
+
+        # CHECK 3: cancel the same one twice (the second must fail)
+        res3 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01")
+        c3_pass = (res3.get("success") is False)
+        print(f"Check 3 - cancel the same one twice (the second must fail): {'PASS' if c3_pass else 'FAIL'}")
+
+        # CHECK 4: reschedule to a free slot
+        res4 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:00 AM", "11:20 AM", "2026-12-01", "2026-12-01")
+        old_cancelled = False
+        new_booked = False
+        with open(temp_appts, mode="r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if r["patient_name"] == "Sara Ahmed" and r["time"] == "11:00 AM" and r["status"] == "cancelled":
+                    old_cancelled = True
+                if r["patient_name"] == "Sara Ahmed" and r["time"] == "11:20 AM" and r["status"] == "booked":
+                    new_booked = True
+        c4_pass = (res4.get("success") is True and old_cancelled and new_booked)
+        print(f"Check 4 - reschedule to a free slot: {'PASS' if c4_pass else 'FAIL'}")
+
+        # CHECK 5: reschedule to a busy slot (must change nothing)
+        with open(temp_appts, mode="r", encoding="utf-8") as f:
+            before_rows = list(csv.DictReader(f))
+
+        res5 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:20 AM", "2:00 PM", "2026-12-01", "2026-12-01", new_doctor="Dr. Imran Siddiqui")
+
+        with open(temp_appts, mode="r", encoding="utf-8") as f:
+            after_rows = list(csv.DictReader(f))
+
+        c5_pass = (res5.get("success") is False and before_rows == after_rows and bool(res5.get("nearest_free_slots")))
+        print(f"Check 5 - reschedule to a busy slot (must change nothing): {'PASS' if c5_pass else 'FAIL'}")
+
+        # CHECK 6: reschedule a missing appointment (must fail)
+        res6 = reschedule_appointment("Ghost Patient", "Dr. Ayesha Khan", "10:00 AM", "11:00 AM", "2026-12-01", "2026-12-01")
+        c6_pass = (res6.get("success") is False)
+        print(f"Check 6 - reschedule a missing appointment (must fail): {'PASS' if c6_pass else 'FAIL'}")
+
+        # CHECK 7: booking window (15 days accepted, 16 days rejected with friendly message)
+        res7_15 = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-15")
+        res7_16 = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-16")
+        expected_phrase = f"We take bookings up to {MAX_DAYS_AHEAD} days ahead, until Tuesday 15 December"
+        c7_pass = (
+            res7_15.get("success") is True
+            and res7_16.get("success") is False
+            and expected_phrase in res7_16.get("error", "")
+        )
+        print(f"Check 7 - booking window (15 days accepted, 16 days rejected): {'PASS' if c7_pass else 'FAIL'}")
+
+    finally:
+        SLOTS_FILE = orig_slots
+        APPOINTMENTS_FILE = orig_appts
+        if orig_today_env is not None:
+            os.environ["CLINIC_TODAY"] = orig_today_env
+        else:
+            os.environ.pop("CLINIC_TODAY", None)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+def main():
+    """Main terminal loop for the clinic appointment booking agent."""
+    print("=" * 60)
+    print("Welcome to Noor Skin Clinic Appointment Booking Assistant")
+    print("Type 'bye' to exit the chat at any time.")
+    print("=" * 60)
+
+    client = genai.Client(api_key=api_key)
+    model_name = "gemini-3.1-flash-lite"
+
+    tool_map = {
+        "find_free_slots": find_free_slots,
+        "book_slot": book_slot,
+        "find_my_appointments": find_my_appointments,
+        "cancel_appointment": cancel_appointment,
+        "reschedule_appointment": reschedule_appointment,
+    }
+
+    config = types.GenerateContentConfig(
+        tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        system_instruction=get_system_instruction(get_clinic_now()),
+        temperature=0.0
+    )
+
+    history = []
+
+    while True:
+        try:
+            user_input = input("\nYou: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAgent: Khuda Hafiz! Goodbye! Feel free to reach out if you need anything else.")
+            sys.exit(0)
+
+        if not user_input:
+            continue
+
+        if is_goodbye(user_input):
+            print("\nAgent: Khuda Hafiz! Goodbye! Feel free to reach out if you need anything else.")
+            sys.exit(0)
+
+        # Update dynamic system instruction with current date/time on each turn
+        config.system_instruction = get_system_instruction(get_clinic_now())
+
+        history.append(types.Content(
+            role="user",
+            parts=[types.Part.from_text(text=user_input)]
+        ))
+
+        final_text = ""
+        for turn in range(5):
+            response = call_gemini_with_retry(client, model_name, history, config)
+
+            if response.function_calls:
+                fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
+                history.append(types.Content(
+                    role="model",
+                    parts=fc_parts
+                ))
+
+                tool_response_parts = []
+                for fn_call in response.function_calls:
+                    fn_name = fn_call.name
+                    fn_args = fn_call.args or {}
+
+                    if fn_name in tool_map:
+                        tool_fn = tool_map[fn_name]
+                        result = tool_fn(**fn_args)
+                    else:
+                        result = {"error": f"Unknown tool '{fn_name}'"}
+
+                    tool_response_parts.append(
+                        types.Part.from_function_response(
+                            name=fn_name,
+                            response={"result": result}
+                        )
+                    )
+
+                history.append(types.Content(
+                    role="user",
+                    parts=tool_response_parts
+                ))
+            else:
+                if response.candidates and response.candidates[0].content:
+                    history.append(response.candidates[0].content)
+                final_text = response.text or ""
+                break
+
+        if not final_text:
+            summary_resp = call_gemini_with_retry(client, model_name, history, config)
+            if summary_resp.candidates and summary_resp.candidates[0].content:
+                history.append(summary_resp.candidates[0].content)
+            final_text = summary_resp.text or ""
+
+        cleaned = clean_reply(final_text)
+        print(f"\nAgent: {cleaned}")
+
+if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        run_selftest()
+        sys.exit(0)
+    main()

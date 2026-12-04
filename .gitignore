@@ -1,0 +1,23 @@
+# Environment variables and secrets
+.env
+.streamlit/secrets.toml
+
+# Clinic patient data
+appointments.csv
+
+# Python-generated files
+__pycache__/
+*.pyc
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv/
+
+# Backups and temporary test data
+backup_hourly/
+backup_before_dates/
+temp_test_run/
