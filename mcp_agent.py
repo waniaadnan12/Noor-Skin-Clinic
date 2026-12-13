@@ -1,4 +1,4 @@
-"""Terminal chat agent for Noor Skin Clinic powered by our MCP server (clinic_server.py)."""
+"""Noor Skin Clinic chat agent using tools from clinic_server.py over MCP stdio."""
 
 import asyncio
 import json
@@ -19,17 +19,16 @@ from agent import (
     get_system_instruction,
 )
 
-load_dotenv()
-
-EXTRA_CONFIRM_INSTRUCTION = (
-    "\n\nCONFIRMATION RULE:\n"
-    "- The app asks the patient for confirmation itself before any booking, cancellation, "
-    "or rescheduling tool runs. Do NOT ask the patient to confirm again in the chat."
-)
+MAX_TURNS_PER_MESSAGE = 5
 
 
-def mcp_tools_to_gemini_declarations(mcp_tools) -> list[types.FunctionDeclaration]:
-    """Convert MCP tool definitions into Gemini FunctionDeclaration objects."""
+def is_read_only_tool(tool) -> bool:
+    """Return True only if the MCP tool explicitly declares read_only_hint=True."""
+    return bool(tool.annotations and tool.annotations.read_only_hint is True)
+
+
+def build_gemini_tools(mcp_tools) -> list[types.Tool]:
+    """Convert MCP tool definitions into a Gemini Tool with FunctionDeclarations."""
     declarations = []
     for t in mcp_tools:
         declarations.append(
@@ -39,146 +38,166 @@ def mcp_tools_to_gemini_declarations(mcp_tools) -> list[types.FunctionDeclaratio
                 parameters_json_schema=t.input_schema,
             )
         )
-    return declarations
+    return [types.Tool(function_declarations=declarations)]
 
 
-def extract_mcp_result(result) -> dict:
-    """Extract a plain dict/text payload from an MCP CallToolResult."""
-    if getattr(result, "structured_content", None) is not None:
-        data = result.structured_content
-    else:
-        texts = [c.text for c in (result.content or []) if hasattr(c, "text") and c.text]
-        joined = "\n".join(texts).strip()
-        try:
-            data = json.loads(joined)
-        except Exception:
-            data = {"message": joined} if joined else {}
-
-    if getattr(result, "is_error", False):
-        if isinstance(data, dict) and "error" not in data:
-            return {"error": data.get("message") or str(data)}
-        if not isinstance(data, dict):
-            return {"error": str(data)}
-    return data if isinstance(data, dict) else {"result": data}
+def extract_tool_text(result) -> str:
+    """Extract text content from an MCP CallToolResult."""
+    if not result.content:
+        return ""
+    parts = []
+    for item in result.content:
+        text = getattr(item, "text", None)
+        if text is not None:
+            parts.append(text)
+        else:
+            parts.append(str(item))
+    return "\n".join(parts)
 
 
 async def run_chat() -> None:
+    load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
-        print("Error: GEMINI_API_KEY is missing. Please set it in .env or your environment.", file=sys.stderr)
+        print("Error: GEMINI_API_KEY is missing. Set it in .env or environment.", file=sys.stderr)
         sys.exit(1)
 
+    client = genai.Client(api_key=api_key)
     server_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clinic_server.py")
-    server_params = StdioServerParameters(command=sys.executable, args=[server_path])
+    server_params = StdioServerParameters(
+        command=sys.executable,
+        args=[server_path],
+    )
 
     async with stdio_client(server_params) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
-
             tools_result = await session.list_tools()
             mcp_tools = tools_result.tools
-            read_only_map = {
-                t.name: bool(t.annotations and t.annotations.read_only_hint is True)
-                for t in mcp_tools
-            }
-            gemini_decls = mcp_tools_to_gemini_declarations(mcp_tools)
+            tool_map = {t.name: t for t in mcp_tools}
+            gemini_tools = build_gemini_tools(mcp_tools)
 
-            client = genai.Client(api_key=api_key)
+            system_instruction = (
+                get_system_instruction(get_clinic_now())
+                + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
+                "so do not ask again in the chat."
+            )
             config = types.GenerateContentConfig(
-                tools=[types.Tool(function_declarations=gemini_decls)],
-                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                system_instruction=get_system_instruction(get_clinic_now()) + EXTRA_CONFIRM_INSTRUCTION,
+                system_instruction=system_instruction,
+                tools=gemini_tools,
                 temperature=0.0,
+                automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             )
 
-            print("=" * 60)
-            print("Noor Skin Clinic MCP Chat Agent")
-            print("Type 'bye' to exit.")
-            print("=" * 60)
-
-            history = []
+            contents: list[types.Content] = []
+            print("Noor Skin Clinic MCP Agent ready. Type 'bye' to exit.", flush=True)
 
             while True:
                 try:
-                    user_input = input("\nYou: ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    print("\nAgent: Khuda Hafiz! Goodbye!")
+                    user_input = input("You: ").strip()
+                except EOFError:
                     break
 
                 if not user_input:
                     continue
                 if user_input.lower() == "bye":
-                    print("\nAgent: Khuda Hafiz! Goodbye!")
+                    print("Goodbye!", flush=True)
                     break
 
-                config.system_instruction = get_system_instruction(get_clinic_now()) + EXTRA_CONFIRM_INSTRUCTION
-                history.append(types.Content(role="user", parts=[types.Part.from_text(text=user_input)]))
+                contents.append(
+                    types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
+                )
 
-                final_text = ""
-                for _turn in range(5):
+                for _turn in range(MAX_TURNS_PER_MESSAGE):
                     response = call_gemini_with_retry(
                         client,
                         MODEL_NAME,
-                        history,
+                        contents,
                         config,
                         max_retries=3,
                     )
 
-                    if response.function_calls:
-                        fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
-                        history.append(types.Content(role="model", parts=fc_parts))
-
-                        tool_response_parts = []
-                        for fn_call in response.function_calls:
-                            fn_name = fn_call.name
-                            fn_args = fn_call.args or {}
-                            print(f"\n[tool call] {fn_name}({json.dumps(fn_args)})")
-
-                            is_read_only = read_only_map.get(fn_name, False)
-                            if not is_read_only:
-                                print(f"About to run {fn_name} with {json.dumps(fn_args)}")
-                                try:
-                                    ans = input("Patient, confirm? yes/no: ").strip().lower()
-                                except (EOFError, KeyboardInterrupt):
-                                    ans = "no"
-
-                                if ans not in ("yes", "haan"):
-                                    print(f"[blocked] {fn_name} was NOT sent to the server")
-                                    res_payload = {"error": "The patient did not confirm this action."}
-                                    print(f"[tool result] {json.dumps(res_payload)}")
-                                    tool_response_parts.append(
-                                        types.Part.from_function_response(name=fn_name, response={"result": res_payload})
-                                    )
-                                    continue
-
-                            mcp_res = await session.call_tool(fn_name, fn_args)
-                            res_payload = extract_mcp_result(mcp_res)
-                            print(f"[tool result] {json.dumps(res_payload)}")
-                            tool_response_parts.append(
-                                types.Part.from_function_response(name=fn_name, response={"result": res_payload})
-                            )
-
-                        history.append(types.Content(role="user", parts=tool_response_parts))
-                    else:
-                        if response.candidates and response.candidates[0].content:
-                            history.append(response.candidates[0].content)
-                        final_text = response.text or ""
+                    candidate = response.candidates[0] if response.candidates else None
+                    if not candidate or not candidate.content:
+                        print("Agent: (no response)", flush=True)
                         break
 
-                if not final_text:
-                    summary_resp = call_gemini_with_retry(
-                        client,
-                        MODEL_NAME,
-                        history,
-                        config,
-                        max_retries=3,
-                    )
-                    if summary_resp.candidates and summary_resp.candidates[0].content:
-                        history.append(summary_resp.candidates[0].content)
-                    final_text = summary_resp.text or ""
+                    contents.append(candidate.content)
 
-                print(f"\nAgent: {clean_reply(final_text)}")
+                    function_calls = [
+                        part.function_call
+                        for part in (candidate.content.parts or [])
+                        if part.function_call is not None
+                    ]
+
+                    if not function_calls:
+                        reply_text = clean_reply(response.text or "")
+                        print(f"Agent: {reply_text}", flush=True)
+                        break
+
+                    tool_response_parts = []
+                    for fc in function_calls:
+                        tool_name = fc.name
+                        tool_args = dict(fc.args) if fc.args else {}
+                        print(f"[tool] {tool_name}({json.dumps(tool_args)})", flush=True)
+
+                        mcp_tool = tool_map.get(tool_name)
+                        if mcp_tool is not None and not is_read_only_tool(mcp_tool):
+                            print(
+                                f"Action: {tool_name} with {json.dumps(tool_args)}",
+                                flush=True,
+                            )
+                            print("Patient, confirm? yes/no", flush=True)
+                            try:
+                                confirm = input().strip().lower()
+                            except EOFError:
+                                confirm = ""
+
+                            if confirm not in ("yes", "haan"):
+                                print(
+                                    f"[blocked] {tool_name} was NOT sent to the server",
+                                    flush=True,
+                                )
+                                tool_response_parts.append(
+                                    types.Part.from_function_response(
+                                        name=tool_name,
+                                        response={"error": "Patient did not confirm this action."},
+                                    )
+                                )
+                                continue
+
+                        result = await session.call_tool(tool_name, tool_args)
+                        result_text = extract_tool_text(result)
+                        print(
+                            f"[result] is_error={result.is_error} {result_text}",
+                            flush=True,
+                        )
+
+                        if result.is_error:
+                            payload = {"error": result_text or "Tool execution failed."}
+                        else:
+                            try:
+                                payload = json.loads(result_text)
+                                if not isinstance(payload, dict):
+                                    payload = {"result": payload}
+                            except (json.JSONDecodeError, TypeError):
+                                payload = {"result": result_text}
+
+                        tool_response_parts.append(
+                            types.Part.from_function_response(
+                                name=tool_name,
+                                response=payload,
+                            )
+                        )
+
+                    contents.append(types.Content(role="user", parts=tool_response_parts))
+                else:
+                    print("Agent: Reached maximum tool turns for this message.", flush=True)
+
+
+def main() -> None:
+    asyncio.run(run_chat())
 
 
 if __name__ == "__main__":
-    asyncio.run(run_chat())
+    main()
