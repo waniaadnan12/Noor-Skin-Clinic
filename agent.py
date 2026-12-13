@@ -14,12 +14,8 @@ from google.genai import types
 # Load environment variables from .env file
 load_dotenv()
 
-# Get Gemini API key from environment
+# Get Gemini API key from environment (checked in main() so module can be imported without a key)
 api_key = os.getenv("GEMINI_API_KEY")
-if not api_key:
-    if "--selftest" not in sys.argv:
-        print("Error: GEMINI_API_KEY not found in .env file.")
-        sys.exit(1)
 
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite")
 
@@ -736,7 +732,7 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
                 "success": False,
                 "error": (
                     f"The clinic is closed on Sundays ({resolved_date}). "
-                    f"Our nearest open days are Saturday {sat_str} and Monday {mon_str}. Which one would you prefer?"
+                    f"Our nearest open days are {sat_str} and {mon_str}. Which one would you prefer?"
                 ),
                 "date": resolved_date,
                 "free_slots": []
@@ -1078,7 +1074,7 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
                 "success": False,
                 "error": (
                     f"The clinic is closed on Sundays ({resolved_date}). "
-                    f"Our nearest open days are Saturday {sat_str} and Monday {mon_str}. Which one would you prefer?"
+                    f"Our nearest open days are {sat_str} and {mon_str}. Which one would you prefer?"
                 ),
                 "date": resolved_date
             }
@@ -1493,7 +1489,7 @@ def reschedule_appointment(
             mon_str = (target_new_date + timedelta(days=1)).strftime("%A %d %B (%Y-%m-%d)")
             return {
                 "success": False,
-                "error": f"The clinic is closed on Sundays ({resolved_new_date}). Our nearest open days are Saturday {sat_str} and Monday {mon_str}."
+                "error": f"The clinic is closed on Sundays ({resolved_new_date}). Our nearest open days are {sat_str} and {mon_str}."
             }
         if (target_new_date - today_date).days > MAX_DAYS_AHEAD:
             return {"success": False, "error": get_booking_limit_error(today_date)}
@@ -1730,7 +1726,7 @@ RULES & POLICIES:
 2. URGENT / EMERGENCY CASES:
 - If the patient mentions urgent symptoms (such as swelling of the face, lips, or tongue, trouble breathing, a severe burn, widespread blistering, or an infected wound with fever):
   * DO NOT book an appointment. DO NOT call any booking tools.
-  * Tell them to contact the clinic directly or go to the nearest emergency room right now. Reply in the user's language.
+  * Tell them clearly that the clinic has been notified, ask for their phone number so the clinic can contact them as soon as possible (ASAP), and advise them to go to the nearest emergency room right now if symptoms are severe. Reply in the user's language (English or Roman Urdu).
 
 3. NO MEDICAL ADVICE:
 - Never give medical advice (no diagnosis, no medicine, no cream).
@@ -1973,6 +1969,10 @@ def run_selftest():
 
 def main():
     """Main terminal loop for the clinic appointment booking agent."""
+    if not api_key:
+        print("Error: GEMINI_API_KEY not found in .env file.", file=sys.stderr)
+        sys.exit(1)
+
     print("=" * 60)
     print("Welcome to Noor Skin Clinic Appointment Booking Assistant")
     print("Type 'bye' to exit the chat at any time.")

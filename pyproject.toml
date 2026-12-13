@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "google-genai>=3.6.1",
+    "mcp>=2",
     "python-dotenv>=1.2.4",
     "streamlit>=1.67.0",
 ]
