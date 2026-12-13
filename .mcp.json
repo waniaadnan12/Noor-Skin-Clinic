@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "noor-skin-clinic": {
+      "command": "uv",
+      "args": ["run", "python", "clinic_server.py"]
+    }
+  }
+}

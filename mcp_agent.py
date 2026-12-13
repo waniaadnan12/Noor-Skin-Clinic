@@ -80,7 +80,9 @@ async def run_chat() -> None:
             system_instruction = (
                 get_system_instruction(get_clinic_now())
                 + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
-                "so do not ask again in the chat."
+                "so do not ask again in the chat. "
+                "If the patient declined, reply that nothing was done, and ask whether they want a different doctor or time. "
+                "Never say the appointment is \"ready to be booked\" after a decline."
             )
             config = types.GenerateContentConfig(
                 system_instruction=system_instruction,
@@ -161,7 +163,12 @@ async def run_chat() -> None:
                                 tool_response_parts.append(
                                     types.Part.from_function_response(
                                         name=tool_name,
-                                        response={"error": "Patient did not confirm this action."},
+                                        response={
+                                            "error": (
+                                                "Patient DECLINED this action. "
+                                                "Nothing was booked, changed, or cancelled."
+                                            )
+                                        },
                                     )
                                 )
                                 continue
