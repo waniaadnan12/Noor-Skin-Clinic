@@ -25,3 +25,5 @@ wheels/
 backup_hourly/
 backup_before_dates/
 temp_test_run/
+
+.agents/ 
