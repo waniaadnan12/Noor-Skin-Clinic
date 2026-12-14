@@ -502,6 +502,24 @@ def load_blocked_slots(target_date_str: str = None, filepath: str = None) -> tup
 
     return blocked_all_docs, blocked_doc_times, reasons
 
+def sanitize_patient_name(patient_name: str) -> tuple[Optional[str], Optional[str]]:
+    """Clean and validate a patient name. Returns (cleaned_name, error_message)."""
+    if patient_name is None:
+        return None, "Patient name cannot be empty. Please provide the patient's full name."
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", str(patient_name))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None, "Patient name cannot be empty. Please provide the patient's full name."
+    if cleaned[0] in ("=", "+", "-", "@"):
+        return None, "Invalid patient name: cannot start with '=', '+', '-', or '@'."
+    if len(cleaned) > 60:
+        return None, "Invalid patient name: maximum 60 characters allowed."
+    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
+    if cleaned.lower() in invalid_names:
+        return None, f"Invalid patient name '{patient_name}'. A valid patient name is required."
+    return cleaned, None
+
+
 def get_nearest_open_dates_for_doctor(doctor_name: str, start_date: date, count: int = 3) -> list[str]:
     """Return up to `count` upcoming non-Sunday dates within MAX_DAYS_AHEAD where doctor is not ALL-day blocked."""
     open_dates = []
@@ -1013,18 +1031,11 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
     today_date = now_karachi.date()
 
     # 1. Validate patient name
-    if not patient_name or not str(patient_name).strip():
+    cleaned_name, name_err = sanitize_patient_name(patient_name)
+    if name_err:
         return {
             "success": False,
-            "error": "Patient name cannot be empty. Please provide the patient's full name.",
-            "date": None
-        }
-    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
-    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
-    if cleaned_name.lower() in invalid_names:
-        return {
-            "success": False,
-            "error": f"Invalid patient name '{patient_name}'. A valid patient name is required to book.",
+            "error": name_err,
             "date": None
         }
 
@@ -1251,18 +1262,11 @@ def find_my_appointments(patient_name: str) -> dict:
     Arguments:
     - patient_name: Full name of the patient (matching ignores case and extra spaces).
     """
-    if not patient_name or not str(patient_name).strip():
+    cleaned_name, name_err = sanitize_patient_name(patient_name)
+    if name_err:
         return {
             "success": False,
-            "error": "Patient name cannot be empty. Please provide your name to check appointments.",
-            "appointments": []
-        }
-    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
-    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
-    if cleaned_name.lower() in invalid_names:
-        return {
-            "success": False,
-            "error": f"Invalid patient name '{patient_name}'. A valid patient name is required to check appointments.",
+            "error": name_err,
             "appointments": []
         }
 

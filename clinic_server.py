@@ -1,9 +1,15 @@
-"""MCP server for Noor Skin Clinic appointment tools (stdio transport)."""
+"""MCP server for Noor Skin Clinic appointment tools (stdio and streamable HTTP)."""
 
+import argparse
+import csv
+import hmac
 import logging
+import os
 import sys
+from datetime import timedelta
 from typing import Optional
 
+from dotenv import dotenv_values
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -14,7 +20,8 @@ import agent
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 logger = logging.getLogger("noor_skin_clinic_mcp")
 
-mcp = MCPServer("Noor Skin Clinic")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
 
 
 def _raise_tool_error(res: dict) -> None:
@@ -28,123 +35,306 @@ def _raise_tool_error(res: dict) -> None:
     raise ToolError(err)
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=True),
-    description=(
-        "Find available 20-minute appointment slots at Noor Skin Clinic. "
-        "When to use: when a patient asks which doctors or times are free on a specific date. "
-        "When NOT to use: do not use without a date, for Sundays (clinic is closed), or for vague phrases like 'next week'—ask the patient for an exact open day first. "
-        "Inputs: date (required, e.g. 'tomorrow', 'Monday', '2026-12-14'), doctor (optional, e.g. 'Dr. Sana Malik'), time (optional, e.g. '4:00 PM'). "
-        "Returns: a dict with date, count, and free_slots list."
-    ),
-)
-def find_free_slots(
-    date: str,
-    doctor: Optional[str] = None,
-    time: Optional[str] = None,
-) -> dict:
-    res = agent.find_free_slots(date=date, doctor=doctor, time=time)
-    if not res.get("success"):
-        _raise_tool_error(res)
-    return res
+def _block_slot_impl(doctor: str, date: str, time: str, reason: str = "") -> dict:
+    """Block a 20-minute slot or an entire day ('ALL') for a doctor in blocked_slots.csv."""
+    canonical_doctor = agent.normalize_doctor(doctor)
+    if not canonical_doctor or canonical_doctor not in agent.DOCTOR_NAMES:
+        raise ToolError(f"Unknown doctor '{doctor}'. Available doctors: {', '.join(agent.DOCTOR_NAMES)}.")
+
+    resolved_date, date_err = agent.resolve_date_input(date)
+    if date_err or not resolved_date:
+        raise ToolError(date_err or f"Invalid date '{date}'. Provide a date from today up to 15 days ahead.")
+
+    today = agent.get_clinic_now().date()
+    from datetime import datetime
+    target_dt = datetime.strptime(resolved_date, "%Y-%m-%d").date()
+    if target_dt < today or target_dt > today + timedelta(days=15):
+        raise ToolError("Date must be between today and 15 days ahead.")
+    if target_dt.weekday() == 6:
+        raise ToolError("The clinic is closed on Sundays.")
+
+    raw_time = (time or "").strip()
+    if raw_time.upper() == "ALL":
+        canonical_time = "ALL"
+    else:
+        norm_t = agent.normalize_time(raw_time)
+        valid_slots = agent.load_slots()
+        if not norm_t or norm_t not in valid_slots:
+            raise ToolError(
+                f"Invalid time '{time}'. Provide a valid 20-minute slot (e.g. '10:00 AM') or 'ALL' for the whole day."
+            )
+        canonical_time = norm_t
+
+    clean_reason = " ".join(str(reason or "").splitlines()).strip()[:120]
+
+    # Check for overlapping booked appointments (warn only, do not cancel).
+    overlaps = []
+    for appt in agent.load_appointments():
+        if appt.get("status", "booked").lower() != "booked":
+            continue
+        if (appt.get("doctor") or "").lower() != canonical_doctor.lower():
+            continue
+        if (appt.get("date") or "") != resolved_date:
+            continue
+        if canonical_time == "ALL" or (appt.get("time") or "") == canonical_time:
+            overlaps.append(appt.get("time"))
+
+    target_file = agent.BLOCKED_SLOTS_FILE
+    file_exists = os.path.exists(target_file) and os.path.getsize(target_file) > 0
+    with open(target_file, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["doctor", "date", "time", "reason"])
+        if not file_exists:
+            writer.writeheader()
+        writer.writerow({
+            "doctor": canonical_doctor,
+            "date": resolved_date,
+            "time": canonical_time,
+            "reason": clean_reason,
+        })
+
+    result = {
+        "success": True,
+        "doctor": canonical_doctor,
+        "date": resolved_date,
+        "time": canonical_time,
+    }
+    if overlaps:
+        result["warning"] = (
+            f"Overlaps {len(overlaps)} booked appointment(s) at {', '.join(overlaps)}. "
+            "They were NOT cancelled; contact those patients separately."
+        )
+    return result
 
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=True),
-    description=(
-        "Look up active booked appointments for a patient by their full name. "
-        "When to use: when a patient wants to view, cancel, or reschedule their appointment. "
-        "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
-        "When NOT to use: do not use with placeholder names like 'unknown' or 'patient'. "
-        "Inputs: patient_name (required, e.g. 'Ali Khan'). "
-        "Returns: a dict with count and list of that patient's booked appointments (doctor, date, time)."
-    ),
-)
-def find_my_appointments(patient_name: str) -> dict:
-    res = agent.find_my_appointments(patient_name=patient_name)
-    if not res.get("success"):
-        _raise_tool_error(res)
-    return res
+def build_server(role: str = "desk") -> MCPServer:
+    """Build an MCPServer registering ONLY the tools allowed for the given role."""
+    if role not in ("desk", "staff", "customer"):
+        raise ValueError(f"Unknown role: {role}")
 
+    server = MCPServer("Noor Skin Clinic")
 
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=False),
-    description=(
-        "Book a 20-minute skin specialist appointment for a patient. "
-        "IMPORTANT: Ask the patient to confirm doctor, date, time, and their full name before calling this tool. "
-        "When NOT to use: never use for urgent/emergency symptoms, Sundays, dates beyond 15 days, or without checking availability first. "
-        "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'). "
-        "Returns: booking confirmation details."
-    ),
-)
-def book_slot(
-    patient_name: str,
-    doctor: str,
-    date: str,
-    time: str,
-) -> dict:
-    res = agent.book_slot(patient_name=patient_name, doctor=doctor, date=date, time=time)
-    if not res.get("success"):
-        _raise_tool_error(res)
-    return res
-
-
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=False),
-    description=(
-        "Cancel an existing booked appointment for a patient. "
-        "IMPORTANT: Call find_my_appointments first and ask which appointment to cancel if there is more than one. "
-        "When NOT to use: do not guess appointment details or cancel past appointments. "
-        "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), time (e.g. '10:00 AM'), date (e.g. '2026-12-14'). "
-        "Returns: cancellation confirmation details."
-    ),
-)
-def cancel_appointment(
-    patient_name: str,
-    doctor: str,
-    time: str,
-    date: Optional[str] = None,
-) -> dict:
-    res = agent.cancel_appointment(patient_name=patient_name, doctor=doctor, time=time, date=date)
-    if not res.get("success"):
-        _raise_tool_error(res)
-    return res
-
-
-@mcp.tool(
-    annotations=ToolAnnotations(read_only_hint=False),
-    description=(
-        "Reschedule an existing booked appointment to a new date, time, or doctor. "
-        "IMPORTANT: Call find_my_appointments first and ask which appointment to move if there is more than one. "
-        "When NOT to use: do not move an appointment without the patient's confirmed new date/time. "
-        "Inputs: patient_name (e.g. 'Sara Ahmed'), doctor (e.g. 'Dr. Sana Malik'), old_time (e.g. '11:00 AM'), "
-        "new_time (e.g. '2:20 PM'), old_date (e.g. '2026-12-14'), new_date (optional), new_doctor (optional). "
-        "Returns: confirmation with old and new appointment details."
-    ),
-)
-def reschedule_appointment(
-    patient_name: str,
-    doctor: str,
-    old_time: str,
-    new_time: str,
-    old_date: Optional[str] = None,
-    new_date: Optional[str] = None,
-    new_doctor: Optional[str] = None,
-) -> dict:
-    res = agent.reschedule_appointment(
-        patient_name=patient_name,
-        doctor=doctor,
-        old_time=old_time,
-        new_time=new_time,
-        old_date=old_date,
-        new_date=new_date,
-        new_doctor=new_doctor,
+    # --- Tools available to ALL roles (customer, desk, staff) ---
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=True),
+        description=(
+            "Find available 20-minute appointment slots at Noor Skin Clinic. "
+            "When to use: when a patient asks which doctors or times are free on a specific date. "
+            "When NOT to use: do not use without a date, for Sundays (clinic is closed), or for vague phrases like 'next week'—ask the patient for an exact open day first. "
+            "Errors: returns an error if the date is invalid, Sunday, or beyond 15 days. "
+            "Inputs: date (required, e.g. 'tomorrow', 'Monday', '2026-12-14'), doctor (optional, e.g. 'Dr. Sana Malik'), time (optional, e.g. '4:00 PM'). "
+            "Returns: a dict with date, count, and free_slots list."
+        ),
     )
-    if not res.get("success"):
-        _raise_tool_error(res)
-    return res
+    def find_free_slots(
+        date: str,
+        doctor: Optional[str] = None,
+        time: Optional[str] = None,
+    ) -> dict:
+        res = agent.find_free_slots(date=date, doctor=doctor, time=time)
+        if not res.get("success"):
+            _raise_tool_error(res)
+        return res
+
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=False),
+        description=(
+            "Book a 20-minute skin specialist appointment for a patient. "
+            "IMPORTANT: Ask the patient to confirm doctor, date, time, and their full name before calling this tool. "
+            "When NOT to use: never use for urgent/emergency symptoms, Sundays, dates beyond 15 days, or without checking availability first. "
+            "Errors: returns an error if the patient name is invalid, too long, or starts with =/+/-/@, or if the slot is unavailable. "
+            "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'). "
+            "Returns: booking confirmation details."
+        ),
+    )
+    def book_slot(
+        patient_name: str,
+        doctor: str,
+        date: str,
+        time: str,
+    ) -> dict:
+        res = agent.book_slot(patient_name=patient_name, doctor=doctor, date=date, time=time)
+        if not res.get("success"):
+            _raise_tool_error(res)
+        return res
+
+    # --- Tools available to desk and staff roles only ---
+    if role in ("desk", "staff"):
+        @server.tool(
+            annotations=ToolAnnotations(read_only_hint=True),
+            description=(
+                "Look up active booked appointments for a patient by their full name. "
+                "When to use: when a patient wants to view, cancel, or reschedule their appointment. "
+                "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
+                "When NOT to use: do not use with placeholder names like 'unknown' or 'patient'. "
+                "Errors: returns an error if the patient name is empty, invalid, or starts with =/+/-/@. "
+                "Inputs: patient_name (required, e.g. 'Ali Khan'). "
+                "Returns: a dict with count and list of that patient's booked appointments (doctor, date, time)."
+            ),
+        )
+        def find_my_appointments(patient_name: str) -> dict:
+            res = agent.find_my_appointments(patient_name=patient_name)
+            if not res.get("success"):
+                _raise_tool_error(res)
+            return res
+
+        @server.tool(
+            annotations=ToolAnnotations(read_only_hint=False),
+            description=(
+                "Cancel an existing booked appointment for a patient. "
+                "IMPORTANT: Call find_my_appointments first and ask which appointment to cancel if there is more than one. "
+                "When NOT to use: do not guess appointment details or cancel past appointments. "
+                "Errors: returns an error if the appointment is not found or details are invalid. "
+                "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), time (e.g. '10:00 AM'), date (e.g. '2026-12-14'). "
+                "Returns: cancellation confirmation details."
+            ),
+        )
+        def cancel_appointment(
+            patient_name: str,
+            doctor: str,
+            time: str,
+            date: Optional[str] = None,
+        ) -> dict:
+            res = agent.cancel_appointment(patient_name=patient_name, doctor=doctor, time=time, date=date)
+            if not res.get("success"):
+                _raise_tool_error(res)
+            return res
+
+        @server.tool(
+            annotations=ToolAnnotations(read_only_hint=False),
+            description=(
+                "Reschedule an existing booked appointment to a new date, time, or doctor. "
+                "IMPORTANT: Call find_my_appointments first and ask which appointment to move if there is more than one. "
+                "When NOT to use: do not move an appointment without the patient's confirmed new date/time. "
+                "Errors: returns an error if the old appointment is not found or the new slot is unavailable. "
+                "Inputs: patient_name (e.g. 'Sara Ahmed'), doctor (e.g. 'Dr. Sana Malik'), old_time (e.g. '11:00 AM'), "
+                "new_time (e.g. '2:20 PM'), old_date (e.g. '2026-12-14'), new_date (optional), new_doctor (optional). "
+                "Returns: confirmation with old and new appointment details."
+            ),
+        )
+        def reschedule_appointment(
+            patient_name: str,
+            doctor: str,
+            old_time: str,
+            new_time: str,
+            old_date: Optional[str] = None,
+            new_date: Optional[str] = None,
+            new_doctor: Optional[str] = None,
+        ) -> dict:
+            res = agent.reschedule_appointment(
+                patient_name=patient_name,
+                doctor=doctor,
+                old_time=old_time,
+                new_time=new_time,
+                old_date=old_date,
+                new_date=new_date,
+                new_doctor=new_doctor,
+            )
+            if not res.get("success"):
+                _raise_tool_error(res)
+            return res
+
+    # --- Staff-only tool ---
+    if role == "staff":
+        @server.tool(
+            annotations=ToolAnnotations(read_only_hint=False),
+            description=(
+                "Block a 20-minute slot or an entire day ('ALL') for a doctor so patients cannot book it. "
+                "When to use: when clinic staff need to mark a doctor unavailable for a slot or full day. "
+                "When NOT to use: never use for Sundays, dates beyond 15 days, or to cancel existing appointments. "
+                "Errors: returns an error if the doctor, date, or time is invalid. "
+                "Inputs: doctor (e.g. 'Dr. Sana Malik'), date (e.g. 'tomorrow' or '2026-12-15'), time (e.g. '11:00 AM' or 'ALL'), reason (optional). "
+                "Returns: confirmation of the block (and a warning if it overlaps booked appointments)."
+            ),
+        )
+        def block_slot(
+            doctor: str,
+            date: str,
+            time: str,
+            reason: str = "",
+        ) -> dict:
+            return _block_slot_impl(doctor=doctor, date=date, time=time, reason=reason)
+
+    return server
+
+
+# Default instance for backwards compatibility if imported
+mcp = build_server("desk")
+
+
+class _BearerAuthMiddleware:
+    """ASGI middleware requiring Authorization: Bearer <token> matching expected_token."""
+
+    def __init__(self, app, expected_token: str):
+        self.app = app
+        self.expected_token = expected_token
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers") or [])
+            auth_val = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
+            prefix = "Bearer "
+            if not auth_val.startswith(prefix):
+                await self._send_401(send)
+                return
+            token = auth_val[len(prefix):]
+            if not hmac.compare_digest(token, self.expected_token):
+                await self._send_401(send)
+                return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _send_401(send):
+        body = b'{"error":"Unauthorized"}'
+        await send({
+            "type": "http.response.start",
+            "status": 401,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+            ],
+        })
+        await send({"type": "http.response.body", "body": body})
+
+
+def _load_env_key(name: str) -> str:
+    env_vals = dotenv_values(ENV_PATH) if os.path.exists(ENV_PATH) else {}
+    return (env_vals.get(name) or os.environ.get(name) or "").strip()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Noor Skin Clinic MCP Server")
+    parser.add_argument("--role", choices=["desk", "staff"], default="desk", help="Stdio server role")
+    parser.add_argument("--http", action="store_true", help="Run customer role over streamable HTTP on 127.0.0.1:8765/mcp")
+    args = parser.parse_args()
+
+    if args.http:
+        token = _load_env_key("CLINIC_SERVER_TOKEN")
+        if not token:
+            print("Error: CLINIC_SERVER_TOKEN is missing in .env; refusing to start HTTP server.", file=sys.stderr)
+            sys.exit(1)
+        server = build_server("customer")
+        import uvicorn
+        app = server.streamable_http_app()
+        authed_app = _BearerAuthMiddleware(app, token)
+        logger.info("Starting Noor Skin Clinic MCP server (customer) over HTTP on 127.0.0.1:8765/mcp...")
+        uvicorn.run(authed_app, host="127.0.0.1", port=8765, log_level="warning")
+        return
+
+    if args.role == "staff":
+        staff_key = os.environ.get("CLINIC_STAFF_KEY", "").strip()
+        admin_key = _load_env_key("CLINIC_ADMIN_KEY")
+        if not staff_key or not admin_key or not hmac.compare_digest(staff_key, admin_key):
+            print("Error: CLINIC_STAFF_KEY is missing or does not match CLINIC_ADMIN_KEY.", file=sys.stderr)
+            sys.exit(1)
+        server = build_server("staff")
+        logger.info("Starting Noor Skin Clinic MCP server (staff) over stdio...")
+        server.run(transport="stdio")
+        return
+
+    server = build_server("desk")
+    logger.info("Starting Noor Skin Clinic MCP server (desk) over stdio...")
+    server.run(transport="stdio")
 
 
 if __name__ == "__main__":
-    logger.info("Starting Noor Skin Clinic MCP server over stdio...")
-    mcp.run(transport="stdio")
+    main()

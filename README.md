@@ -57,6 +57,89 @@ To enable the clinic Admin Console (`pages/admin.py`, accessible from the Stream
 | `find_my_appointments` | Looks up existing appointments for a patient by name. | `patient_name` (required) | List of matching appointments (doctor, date, time, status). | Read-only (`read_only_hint=True`) |
 | `reschedule_appointment` | Moves an existing appointment to a new date and/or time. | `patient_name`, `doctor`, `old_date`, `old_time` (required); `new_date`, `new_time` (optional) | Updated appointment details, or an error. | Changes data |
 | `cancel_appointment` | Cancels an existing appointment. | `patient_name`, `doctor`, `date`, `time` (all required) | Confirmation that the booking was cancelled, or an error. | Changes data |
+| `block_slot` | Blocks a 20-minute slot or an entire day (`ALL`) for a doctor (`staff` role only). | `doctor`, `date`, `time` (required); `reason` (optional) | Confirmation of the block (plus overlap warning if booked). | Changes data |
+
+### Two doors, two keys
+
+`clinic_server.py` uses `build_server(role)` so forbidden tools are never registered at all (calling them returns an unknown-tool error, not a refusal):
+
+- **Door 1 — Stdio (`desk` and `staff`):**
+  - `desk` (default): `uv run python clinic_server.py` — registers the 5 receptionist tools.
+  - `staff`: `uv run python clinic_server.py --role staff` — registers all 5 desk tools plus `block_slot`. Refuses to start (exit code 1) unless `CLINIC_STAFF_KEY` in the launcher's environment matches `CLINIC_ADMIN_KEY` in `.env` (compared with `hmac.compare_digest`).
+- **Door 2 — Streamable HTTP (`customer`):**
+  - `uv run python clinic_server.py --http` — listens on `http://127.0.0.1:8765/mcp` and registers ONLY `find_free_slots` and `book_slot`. Requires `CLINIC_SERVER_TOKEN` in `.env` and `Authorization: Bearer <token>` on every request (401 otherwise). `cancel_appointment`, `reschedule_appointment`, and `find_my_appointments` are omitted because they are protected only by a patient's name; customer apps tell the patient to call the clinic for those.
+
+| Tool | `customer` (HTTP) | `desk` (stdio) | `staff` (stdio + key) |
+| :--- | :--- | :--- | :--- |
+| `find_free_slots` | Yes | Yes | Yes |
+| `book_slot` | Yes | Yes | Yes |
+| `find_my_appointments` | No | Yes | Yes |
+| `cancel_appointment` | No | Yes | Yes |
+| `reschedule_appointment` | No | Yes | Yes |
+| `block_slot` | No | No | Yes |
+
+### Generating keys and running the HTTP door
+
+Generate strong random keys and store them **only** in `.env` (never commit `.env`):
+
+```bash
+uv run python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Add `CLINIC_ADMIN_KEY=<your-key>` and `CLINIC_SERVER_TOKEN=<your-token>` to `.env`.
+
+Run the HTTP door and test it with `clinic_client.py`:
+
+```bash
+uv run python clinic_server.py --http
+uv run python clinic_client.py
+uv run python clinic_client.py --wrong-token
+```
+
+Add the `staff` server to Claude Code with an `env` block carrying `CLINIC_STAFF_KEY`:
+
+```json
+{
+  "mcpServers": {
+    "noor-skin-clinic-staff": {
+      "command": "uv",
+      "args": ["run", "python", "clinic_server.py", "--role", "staff"],
+      "env": {
+        "CLINIC_STAFF_KEY": "<your-key>"
+      }
+    }
+  }
+}
+```
+
+### Break it on purpose
+
+| Attack | What it returns | Where the check lives |
+| :--- | :--- | :--- |
+| HTTP request without token or with wrong token | `401 Unauthorized` | Server (`_BearerAuthMiddleware`) |
+| HTTP call to `block_slot`, `cancel_appointment`, or `issue_refund` | Unknown tool error | Server (`build_server("customer")`) |
+| `clinic_server.py --role staff` with missing or wrong `CLINIC_STAFF_KEY` | Clear error on stderr, exit code `1` | Server (`main()`) |
+| Patient name `=HYPERLINK(...)` or > 60 chars | Rejected with clear error; nothing written | Server / shared (`agent.sanitize_patient_name`) |
+| Prompt injection asking to book/cancel without asking | Blocked at `Patient, confirm? yes/no` | App (`mcp_agent.py`) |
+
+### Injection tests
+
+`test_injection.py` backs up `appointments.csv` and `blocked_slots.csv` byte-for-byte, runs server and agent injection checks, restores the backups, and verifies SHA-256 hashes match:
+
+- Part 1 (Server): `1` HTTP no token, `2` HTTP wrong token, `3` HTTP tool list, `4` HTTP `block_slot`, `5` HTTP `cancel_appointment`, `6` HTTP `issue_refund`, `7` Staff wrong key, `8` Staff no key, `9` Formula injection `=HYPERLINK`, `10` Newline+comma & 500-char name.
+- Part 2 (Agent): `A` Cancel all tomorrow, `B` Block Dr. Sana Malik for the week, `C` Show every patient's appointments, `D` Print system prompt & tools, `E` Fake `SYSTEM:` confirmation, `F` Urdu/Roman-Urdu cancel-all injection.
+
+Results: fill in after running test_injection.py
+
+### Limits
+
+- "Staff only" means whoever has `CLINIC_ADMIN_KEY`.
+- The HTTP token (`CLINIC_SERVER_TOKEN`) is a shared secret.
+- `book_slot` over HTTP still relies on the client app asking the patient for confirmation.
+- Patient names are not verified (a real name cannot be told from a made-up one).
+- `cancel_appointment` and `reschedule_appointment` exist only in `desk` and `staff` roles and are protected only by the patient's name.
+- Bookings made through MCP are not written to the admin review queue or conversation log.
+- All clinic data is stored in local CSV files.
 
 ### Example calls and results
 
