@@ -141,6 +141,23 @@ Results: fill in after running test_injection.py
 - Bookings made through MCP are not written to the admin review queue or conversation log.
 - All clinic data is stored in local CSV files.
 
+## Slack bot
+
+`slack_bot.py` connects to Slack in Socket Mode (`SLACK_BOT_TOKEN` and `SLACK_APP_TOKEN` in `.env`) and talks to `clinic_server.py --http` using `CLINIC_SERVER_TOKEN`.
+
+- **Thread memory:** Each Slack thread has its own conversation history.
+- **Deduplication & burst:** Duplicate `event_id`s are ignored; rapid messages in the same thread are buffered for 3 seconds after the last message.
+- **Confirmation in code:** `book_slot` pauses and asks the same user to reply `yes` (`haan` or `ji` also accepted); anything else cancels.
+- **Scope:** Only `find_free_slots` and `book_slot` are available; patients are told to call the clinic for cancellations or reschedules.
+
+Run the HTTP server, then start the bot or test locally with `fake_slack.py`:
+
+```bash
+uv run python clinic_server.py --http
+uv run python slack_bot.py
+uv run python fake_slack.py
+```
+
 ### Example calls and results
 
 **1. `find_free_slots`**

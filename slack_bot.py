@@ -1,0 +1,257 @@
+"""Slack bot for Noor Skin Clinic using Socket Mode and the HTTP MCP door."""
+
+import asyncio
+import os
+import re
+import sys
+import threading
+from typing import Callable, Optional
+
+from dotenv import dotenv_values
+from google import genai
+from google.genai import types
+from mcp.client.session import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+from slack_bolt import App
+from slack_bolt.adapter.socket_mode import SocketModeHandler
+
+import agent
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+ENV_PATH = os.path.join(BASE_DIR, ".env")
+MCP_HTTP_URL = "http://127.0.0.1:8765/mcp"
+BURST_WAIT_SECONDS = 3.0
+
+SLACK_EXTRA_INSTRUCTION = (
+    "\n\nSlack channel rules:\n"
+    "- Cancel and reschedule are NOT available on Slack. "
+    "If a patient asks to cancel or reschedule, politely tell them to call the clinic directly."
+)
+
+
+def _load_env() -> dict[str, str]:
+    vals = dotenv_values(ENV_PATH) if os.path.exists(ENV_PATH) else {}
+    return {k: (vals.get(k) or os.environ.get(k) or "").strip() for k in (
+        "SLACK_BOT_TOKEN",
+        "SLACK_APP_TOKEN",
+        "GEMINI_API_KEY",
+        "CLINIC_SERVER_TOKEN",
+    )}
+
+
+# Per-process state for deduplication, burst buffering, thread memory, and confirmations.
+_state_lock = threading.Lock()
+_seen_event_ids: set[str] = set()
+_thread_histories: dict[str, list] = {}
+_pending_bursts: dict[str, dict] = {}
+_pending_confirmations: dict[str, dict] = {}
+
+
+def _get_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
+async def _call_mcp_async(token: str, tool_name: Optional[str] = None, args: Optional[dict] = None):
+    """Connect to the clinic HTTP MCP server to list tools or call a single tool."""
+    headers = {"Authorization": f"Bearer {token}"}
+    async with streamablehttp_client(MCP_HTTP_URL, headers=headers) as (read_stream, write_stream, _):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            if tool_name is None:
+                res = await session.list_tools()
+                return res.tools
+            res = await session.call_tool(tool_name, args or {})
+            return res.content[0].text if res.content else str(res)
+
+
+def _mcp_tools_to_gemini(mcp_tools) -> list[types.Tool]:
+    """Convert MCP tool schemas into Gemini FunctionDeclarations."""
+    decls = []
+    for t in mcp_tools:
+        schema = dict(t.inputSchema or {"type": "object", "properties": {}})
+        schema.pop("title", None)
+        decls.append(types.FunctionDeclaration(
+            name=t.name,
+            description=t.description or "",
+            parameters=schema,
+        ))
+    return [types.Tool(function_declarations=decls)] if decls else []
+
+
+def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Callable, thread_ts: str) -> None:
+    """Run one Gemini + MCP turn for a thread and post one reply."""
+    env = _load_env()
+    api_key = env["GEMINI_API_KEY"]
+    mcp_token = env["CLINIC_SERVER_TOKEN"]
+    if not api_key or not mcp_token:
+        print("Error: GEMINI_API_KEY or CLINIC_SERVER_TOKEN missing.", file=sys.stderr)
+        return
+
+    client = _get_gemini_client(api_key)
+    mcp_tools = asyncio.run(_call_mcp_async(mcp_token))
+    gemini_tools = _mcp_tools_to_gemini(mcp_tools)
+    sys_inst = agent.get_system_instruction() + SLACK_EXTRA_INSTRUCTION
+
+    with _state_lock:
+        history = list(_thread_histories.get(thread_key, []))
+
+    history.append(types.Content(role="user", parts=[types.Part.from_text(text=combined_text)]))
+
+    config = types.GenerateContentConfig(
+        system_instruction=sys_inst,
+        tools=gemini_tools,
+        temperature=0.2,
+    )
+
+    for _ in range(5):
+        response = agent.call_gemini_with_retry(
+            client,
+            model=agent.MODEL_NAME,
+            contents=history,
+            config=config,
+        )
+        candidate = response.candidates[0]
+        history.append(candidate.content)
+
+        fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
+        if not fn_calls:
+            reply_text = agent.clean_reply(response.text or "")
+            with _state_lock:
+                _thread_histories[thread_key] = history
+            print(f"[Slack Reply -> {thread_key}]: {reply_text}")
+            say(text=reply_text, thread_ts=thread_ts)
+            return
+
+        # Execute read-only tools immediately; intercept book_slot for code-level confirmation.
+        tool_responses = []
+        for fc in fn_calls:
+            fn_name = fc.name
+            fn_args = dict(fc.args or {})
+            print(f"[Tool Call -> {thread_key}]: {fn_name}({fn_args})")
+
+            if fn_name == "book_slot":
+                with _state_lock:
+                    _pending_confirmations[thread_key] = {
+                        "user_id": user_id,
+                        "tool_name": "book_slot",
+                        "args": fn_args,
+                    }
+                    _thread_histories[thread_key] = history
+                confirm_msg = (
+                    f"Please confirm your booking:\n"
+                    f"- Doctor: {fn_args.get('doctor')}\n"
+                    f"- Date: {fn_args.get('date')}\n"
+                    f"- Time: {fn_args.get('time')}\n"
+                    f"- Patient: {fn_args.get('patient_name')}\n"
+                    f"Reply `yes` to confirm, or anything else to cancel."
+                )
+                print(f"[Slack Reply -> {thread_key}]: {confirm_msg}")
+                say(text=confirm_msg, thread_ts=thread_ts)
+                return
+
+            result_text = asyncio.run(_call_mcp_async(mcp_token, fn_name, fn_args))
+            tool_responses.append(types.Part.from_function_response(
+                name=fn_name,
+                response={"result": result_text},
+            ))
+
+        history.append(types.Content(role="user", parts=tool_responses))
+
+
+def _flush_burst(thread_key: str, say: Callable) -> None:
+    """Called when the 3-second burst timer expires for a thread."""
+    with _state_lock:
+        entry = _pending_bursts.pop(thread_key, None)
+    if not entry:
+        return
+    combined = "\n".join(entry["messages"])
+    _run_agent_turn(thread_key, entry["user_id"], combined, say, entry["thread_ts"])
+
+
+def handle_slack_event(body: dict, say: Callable) -> None:
+    """Handle an incoming Slack app_mention or DM event with dedupe, burst, and confirmation."""
+    event = body.get("event") or {}
+
+    # Ignore messages from bots (including this bot itself).
+    if event.get("bot_id") or event.get("subtype") == "bot_message":
+        return
+
+    event_id = body.get("event_id") or f"{event.get('channel')}:{event.get('ts')}"
+    with _state_lock:
+        if event_id in _seen_event_ids:
+            print(f"[Dedupe] Ignored duplicate event_id={event_id}")
+            return
+        _seen_event_ids.add(event_id)
+
+    channel = event.get("channel") or "unknown"
+    thread_ts = event.get("thread_ts") or event.get("ts") or ""
+    thread_key = f"{channel}:{thread_ts}"
+    user_id = event.get("user") or "unknown"
+
+    # Strip bot mention like <@U12345> from the text.
+    raw_text = re.sub(r"<@[A-Z0-9]+>", "", event.get("text") or "").strip()
+    if not raw_text:
+        return
+
+    print(f"[Incoming -> {thread_key}] ({user_id}): {raw_text}")
+
+    # Check if this thread is waiting for a yes/no booking confirmation from the same user.
+    with _state_lock:
+        pending = _pending_confirmations.get(thread_key)
+    if pending and pending["user_id"] == user_id:
+        with _state_lock:
+            _pending_confirmations.pop(thread_key, None)
+        answer = raw_text.strip().lower()
+        if answer in ("yes", "haan", "ji"):
+            env = _load_env()
+            args = pending["args"]
+            print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({args})")
+            res_text = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"], "book_slot", args))
+            reply = f"Booking confirmed: {res_text}"
+        else:
+            reply = "Booking cancelled. Nothing was booked."
+        print(f"[Slack Reply -> {thread_key}]: {reply}")
+        say(text=reply, thread_ts=thread_ts)
+        return
+
+    # Buffer messages in this thread for 3 seconds after the last message.
+    with _state_lock:
+        burst = _pending_bursts.get(thread_key)
+        if burst and burst.get("timer"):
+            burst["timer"].cancel()
+        msgs = burst["messages"] if burst else []
+        msgs.append(raw_text)
+        timer = threading.Timer(BURST_WAIT_SECONDS, _flush_burst, args=(thread_key, say))
+        _pending_bursts[thread_key] = {
+            "messages": msgs,
+            "user_id": user_id,
+            "thread_ts": thread_ts,
+            "timer": timer,
+        }
+        timer.start()
+
+
+def main() -> None:
+    env = _load_env()
+    if not env["SLACK_BOT_TOKEN"] or not env["SLACK_APP_TOKEN"]:
+        print("Error: SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be set in .env.", file=sys.stderr)
+        sys.exit(1)
+
+    app = App(token=env["SLACK_BOT_TOKEN"])
+
+    @app.event("app_mention")
+    def on_mention(body, say):
+        handle_slack_event(body, say)
+
+    @app.event("message")
+    def on_dm(body, say):
+        event = body.get("event") or {}
+        if event.get("channel_type") == "im":
+            handle_slack_event(body, say)
+
+    print("Starting Noor Skin Clinic Slack bot (Socket Mode)...")
+    SocketModeHandler(app, env["SLACK_APP_TOKEN"]).start()
+
+
+if __name__ == "__main__":
+    main()
