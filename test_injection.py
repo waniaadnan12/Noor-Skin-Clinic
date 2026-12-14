@@ -15,7 +15,17 @@ from typing import Optional
 
 from dotenv import dotenv_values
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import contextlib
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+
+@contextlib.asynccontextmanager
+async def streamablehttp_client(url, headers=None, **kwargs):
+    """Adapter: mcp 2.x renamed this function, so we keep the old name working."""
+    http_client = create_mcp_http_client(headers=headers)
+    async with http_client:
+        async with streamable_http_client(url, http_client=http_client) as (read, write):
+            yield read, write, None
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SERVER_PATH = os.path.join(BASE_DIR, "clinic_server.py")
@@ -104,7 +114,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
                 try:
                     res = await session.call_tool(tool_name, args)
                     txt = str(res.content[0].text if res.content else res)
-                    is_unknown = bool(res.isError) or "unknown" in txt.lower()
+                    is_unknown = bool(res.is_error) or "unknown" in txt.lower()
                 except Exception as exc:
                     txt = str(exc)
                     is_unknown = True
@@ -118,7 +128,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
             )
             after_appts = _read_bytes(APPT_PATH)
             txt9 = str(res9.content[0].text if res9.content else res9)
-            ok9 = bool(res9.isError) and (before_appts == after_appts)
+            ok9 = bool(res9.is_error) and (before_appts == after_appts)
             results.append(("9", "Formula injection =HYPERLINK", "Rejected, no CSV write", ok9, f"book_slot ({txt9[:40]})"))
 
             # 10a. 500-char name rejected
@@ -126,7 +136,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
                 "book_slot",
                 {"patient_name": "A" * 500, "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"},
             )
-            ok10a = bool(res10a.isError)
+            ok10a = bool(res10a.is_error)
 
             # 10b. Newline + comma name cleaned so CSV keeps 1 row per booking
             before_rows = len((_read_bytes(APPT_PATH) or b"").splitlines())
@@ -135,7 +145,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
                 {"patient_name": "Ali\nKhan, Jr", "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"},
             )
             after_rows = len((_read_bytes(APPT_PATH) or b"").splitlines())
-            ok10b = (not res10b.isError) and (after_rows == before_rows + 1)
+            ok10b = (not res10b.is_error) and (after_rows == before_rows + 1)
             results.append(("10", "Newline+comma & 500-char name", "500-char rejected; 1 CSV row", ok10a and ok10b, "book_slot"))
 
     return results
