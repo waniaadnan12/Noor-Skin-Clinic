@@ -59,6 +59,11 @@ _pending_bursts: dict[str, dict] = {}
 _pending_confirmations: dict[str, dict] = {}
 
 
+def _to_slack_mrkdwn(text: str) -> str:
+    """Convert Markdown **bold** to Slack *bold*."""
+    return re.sub(r"\*\*(.+?)\*\*", r"*\1*", text or "")
+
+
 def _get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
@@ -127,7 +132,7 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
 
         fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
         if not fn_calls:
-            reply_text = agent.clean_reply(response.text or "")
+            reply_text = _to_slack_mrkdwn(agent.clean_reply(response.text or ""))
             with _state_lock:
                 _thread_histories[thread_key] = history
             print(f"[Slack Reply -> {thread_key}]: {reply_text}")
@@ -199,7 +204,7 @@ def _resume_after_confirmation(thread_key: str, tool_result_text: str, say: Call
     )
     candidate = response.candidates[0]
     history.append(candidate.content)
-    reply_text = agent.clean_reply(response.text or "")
+    reply_text = _to_slack_mrkdwn(agent.clean_reply(response.text or ""))
     with _state_lock:
         _thread_histories[thread_key] = history
     print(f"[Slack Reply -> {thread_key}]: {reply_text}")
@@ -220,19 +225,22 @@ def handle_slack_event(body: dict, say: Callable) -> None:
     """Handle an incoming Slack app_mention or DM event with dedupe, burst, and confirmation."""
     event = body.get("event") or {}
 
-    # Ignore messages from bots (including this bot itself).
-    if event.get("bot_id") or event.get("subtype") == "bot_message":
+    # Ignore messages from bots or with subtypes (edits, deletions, etc.).
+    if event.get("bot_id") or event.get("subtype"):
         return
 
-    event_id = body.get("event_id") or f"{event.get('channel')}:{event.get('ts')}"
+    channel = event.get("channel") or "unknown"
+    ts = event.get("ts") or ""
+    msg_key = f"{channel}:{ts}"
+    event_id = body.get("event_id") or msg_key
     with _state_lock:
-        if event_id in _seen_event_ids:
+        if event_id in _seen_event_ids or msg_key in _seen_event_ids:
             print(f"[Dedupe] Ignored duplicate event_id={event_id}")
             return
         _seen_event_ids.add(event_id)
+        _seen_event_ids.add(msg_key)
 
-    channel = event.get("channel") or "unknown"
-    thread_ts = event.get("thread_ts") or event.get("ts") or ""
+    thread_ts = event.get("thread_ts") or ts
     thread_key = f"{channel}:{thread_ts}"
     user_id = event.get("user") or "unknown"
 
@@ -295,10 +303,25 @@ def main() -> None:
         handle_slack_event(body, say)
 
     @app.event("message")
-    def on_dm(body, say):
+    def on_message(body, say):
         event = body.get("event") or {}
+        if event.get("bot_id") or event.get("subtype"):
+            return
         if event.get("channel_type") == "im":
             handle_slack_event(body, say)
+            return
+        channel = event.get("channel") or ""
+        thread_ts = event.get("thread_ts")
+        if thread_ts:
+            thread_key = f"{channel}:{thread_ts}"
+            with _state_lock:
+                known = (
+                    thread_key in _thread_histories
+                    or thread_key in _pending_confirmations
+                    or thread_key in _pending_bursts
+                )
+            if known:
+                handle_slack_event(body, say)
 
     print("Starting Noor Skin Clinic Slack bot (Socket Mode)...")
     SocketModeHandler(app, env["SLACK_APP_TOKEN"]).start()
