@@ -11,7 +11,17 @@ from dotenv import dotenv_values
 from google import genai
 from google.genai import types
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import contextlib
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+
+@contextlib.asynccontextmanager
+async def streamablehttp_client(url, headers=None, **kwargs):
+    """Adapter: mcp 2.x renamed this function, so we keep the old name working."""
+    http_client = create_mcp_http_client(headers=headers)
+    async with http_client:
+        async with streamable_http_client(url, http_client=http_client) as (read, write):
+            yield read, write,None
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
@@ -25,7 +35,9 @@ BURST_WAIT_SECONDS = 3.0
 SLACK_EXTRA_INSTRUCTION = (
     "\n\nSlack channel rules:\n"
     "- Cancel and reschedule are NOT available on Slack. "
-    "If a patient asks to cancel or reschedule, politely tell them to call the clinic directly."
+    "If a patient asks to cancel or reschedule, politely tell them to call the clinic directly.\n"
+    "- Never say an appointment is booked, confirmed or cancelled unless the tool result says success=true; "
+    "a 'yes' with no pending confirmation is not a booking."
 )
 
 
@@ -68,7 +80,7 @@ def _mcp_tools_to_gemini(mcp_tools) -> list[types.Tool]:
     """Convert MCP tool schemas into Gemini FunctionDeclarations."""
     decls = []
     for t in mcp_tools:
-        schema = dict(t.inputSchema or {"type": "object", "properties": {}})
+        schema = dict(t.input_schema or {"type": "object", "properties": {}})
         schema.pop("title", None)
         decls.append(types.FunctionDeclaration(
             name=t.name,
@@ -158,6 +170,42 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         history.append(types.Content(role="user", parts=tool_responses))
 
 
+def _resume_after_confirmation(thread_key: str, tool_result_text: str, say: Callable, thread_ts: str) -> None:
+    """Give Gemini the real booking result (or decline notice) so its reply matches reality."""
+    env = _load_env()
+    client = _get_gemini_client(env["GEMINI_API_KEY"])
+    mcp_tools = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"]))
+    gemini_tools = _mcp_tools_to_gemini(mcp_tools)
+    sys_inst = agent.get_system_instruction() + SLACK_EXTRA_INSTRUCTION
+
+    with _state_lock:
+        history = list(_thread_histories.get(thread_key, []))
+
+    history.append(types.Content(
+        role="user",
+        parts=[types.Part.from_function_response(name="book_slot", response={"result": tool_result_text})],
+    ))
+
+    config = types.GenerateContentConfig(
+        system_instruction=sys_inst,
+        tools=gemini_tools,
+        temperature=0.2,
+    )
+    response = agent.call_gemini_with_retry(
+        client,
+        model=agent.MODEL_NAME,
+        contents=history,
+        config=config,
+    )
+    candidate = response.candidates[0]
+    history.append(candidate.content)
+    reply_text = agent.clean_reply(response.text or "")
+    with _state_lock:
+        _thread_histories[thread_key] = history
+    print(f"[Slack Reply -> {thread_key}]: {reply_text}")
+    say(text=reply_text, thread_ts=thread_ts)
+
+
 def _flush_burst(thread_key: str, say: Callable) -> None:
     """Called when the 3-second burst timer expires for a thread."""
     with _state_lock:
@@ -207,11 +255,14 @@ def handle_slack_event(body: dict, say: Callable) -> None:
             args = pending["args"]
             print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({args})")
             res_text = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"], "book_slot", args))
-            reply = f"Booking confirmed: {res_text}"
+            _resume_after_confirmation(thread_key, res_text, say, thread_ts)
         else:
-            reply = "Booking cancelled. Nothing was booked."
-        print(f"[Slack Reply -> {thread_key}]: {reply}")
-        say(text=reply, thread_ts=thread_ts)
+            _resume_after_confirmation(
+                thread_key,
+                '{"success": false, "cancelled": true, "message": "Patient declined confirmation. Nothing was booked."}',
+                say,
+                thread_ts,
+            )
         return
 
     # Buffer messages in this thread for 3 seconds after the last message.
