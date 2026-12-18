@@ -5,6 +5,7 @@ import html
 import hmac
 from datetime import timedelta
 import pandas as pd
+import guards
 import streamlit as st
 from dotenv import load_dotenv
 
@@ -252,6 +253,15 @@ for r in blocked_rows:
     if b_date >= today_str:
         stat_blocked_future += len(agent.VALID_SLOTS) if b_time.upper() == "ALL" else 1
 
+_open_urgent = guards.count_open_urgent()
+if _open_urgent > 0:
+    _b_col1, _b_col2 = st.columns([5, 1])
+    with _b_col1:
+        st.error(f"🚨 {_open_urgent} urgent patient(s) waiting for a call")
+    with _b_col2:
+        if st.button("Refresh", key="refresh_urgent_banner", use_container_width=True):
+            st.rerun()
+
 stats_items = [
     ("New chats", stat_new_chats, "💬", "admin-stat-blue"),
     ("Awaiting review", stat_awaiting_review, "⏳", "admin-stat-amber"),
@@ -286,7 +296,7 @@ for col, (lbl, val, icon, cls) in zip(row2, stats_items[3:]):
 # -----------------------------------------------------------------------------
 tab_conv, tab_review, tab_appts, tab_sched = st.tabs([
     "Conversations",
-    "Review queue",
+    f"Review queue ({stat_awaiting_review})" if stat_awaiting_review > 0 else "Review queue",
     "Appointments",
     "Schedule control",
 ])
@@ -422,6 +432,28 @@ with tab_review:
                 badge_cls = "admin-badge-urgent" if kind == "urgent" else "admin-badge-kind"
                 kind_label = kind.replace("_", " ")
 
+                _followups = guards.load_urgent_followups() if kind == "urgent" else []
+                _fu_match = None
+                _fu_idx = None
+                for _i, _fu in enumerate(_followups):
+                    if (_fu.get("session_id") or "").strip() == sid:
+                        _fu_match = _fu
+                        _fu_idx = _i
+
+                _extra_html = ""
+                if kind == "urgent":
+                    if _fu_match:
+                        _pname = html.escape((_fu_match.get("patient_name") or "").strip())
+                        _pphone = (_fu_match.get("phone") or "").strip()
+                        _fstatus = (_fu_match.get("status") or "open").strip().lower()
+                        if _fstatus == "open" and _pphone:
+                            _phone_html = f'{html.escape(_pphone)} (<a href="tel:{html.escape(_pphone)}">tel:{html.escape(_pphone)}</a>)'
+                        else:
+                            _phone_html = html.escape(_pphone)
+                        _extra_html = f'<div style="margin-top:0.25rem;font-size:0.88rem;"><strong>Patient:</strong> {_pname} &bull; <strong>Phone:</strong> {_phone_html} ({html.escape(_fstatus)})</div>'
+                    else:
+                        _extra_html = '<div style="margin-top:0.25rem;font-size:0.88rem;color:#5C7471;">No contact details given</div>'
+
                 c_body, c_act = st.columns([4.2, 1.1])
                 with c_body:
                     status_tag = "Reviewed" if is_reviewed else "Pending"
@@ -433,10 +465,17 @@ with tab_review:
                         f'<span style="font-size:0.8rem;color:#5C7471;">{html.escape(ts)} &bull; {status_tag}</span>'
                         f'</div>'
                         f'<div style="margin-top:0.35rem;color:#1D2B2E;font-size:0.92rem;">{html.escape(detail)}</div>'
+                        f'{_extra_html}'
                         f'</div>',
                         unsafe_allow_html=True,
                     )
                 with c_act:
+                    if kind == "urgent" and _fu_match and (_fu_match.get("status") or "").strip().lower() == "open":
+                        if st.button("Mark contacted", key=f"mark_contacted_{orig_idx}", use_container_width=True):
+                            guards.mark_contacted(_fu_idx)
+                            review_rows[orig_idx]["reviewed"] = "yes"
+                            write_csv_rows(REVIEW_LOG_FILE, rev_fieldnames, review_rows)
+                            st.rerun()
                     if not is_reviewed:
                         if st.button("Mark reviewed", key=f"mark_rev_{orig_idx}", use_container_width=True):
                             review_rows[orig_idx]["reviewed"] = "yes"

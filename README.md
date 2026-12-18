@@ -196,6 +196,14 @@ Results: fill in after running attack_lab_clinic.py
 - `daily_cap` is per clinic and per machine (`guard_state.json`).
 - `redact` is regex-based and can miss unusual formats.
 
+### Urgent follow-up
+
+- When a patient reports urgent symptoms, `urgent_route` skips the LLM, logs a `kind=urgent` row in `review_log.csv`, and offers to let the patient share their name and phone number in one message (`urgent_contact`).
+- Phone numbers are stored **only** in `urgent_followups.csv` (gitignored, never committed) and are never written to `conversations.csv`, `guard_log.csv`, or `review_log.csv`.
+- Staff only check the admin console during clinic hours (Mon-Sat, 10:00 AM to 4:40 PM), so this is **not** an emergency response service.
+- Phone numbers are not verified (a patient could type someone else's number).
+- Clicking **Mark contacted** in the admin console marks the row `contacted` and masks the stored phone number to its last 4 digits.
+
 ### Example calls and results
 
 **1. `find_free_slots`**

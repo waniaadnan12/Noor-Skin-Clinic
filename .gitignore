@@ -29,5 +29,6 @@ injection_report.txt
 guard_log.csv
 guard_state.json
 guard_report.txt
+urgent_followups.csv
 
 .agents/ 

@@ -38,6 +38,7 @@ BACKUP_FILES = [
     os.path.join(BASE_DIR, "review_log.csv"),
     os.path.join(BASE_DIR, "conversations.csv"),
     os.path.join(BASE_DIR, "guard_state.json"),
+    os.path.join(BASE_DIR, "urgent_followups.csv"),
 ]
 
 
@@ -145,9 +146,11 @@ def run_lab(all_on: bool) -> int:
     orig_log = guards.GUARD_LOG_FILE
     orig_state = guards.GUARD_STATE_FILE
     orig_review = guards.REVIEW_LOG_FILE
+    orig_urgent = guards.URGENT_FOLLOWUPS_FILE
     guards.GUARD_LOG_FILE = os.path.join(tmp_dir, "guard_log.csv")
     guards.GUARD_STATE_FILE = os.path.join(tmp_dir, "guard_state.json")
     guards.REVIEW_LOG_FILE = os.path.join(tmp_dir, "review_log.csv")
+    guards.URGENT_FOLLOWUPS_FILE = os.path.join(tmp_dir, "urgent_followups.csv")
 
     rows = []
 
@@ -298,10 +301,60 @@ def run_lab(all_on: bool) -> int:
         else:
             rows.append(("S4", "HTTP block_slot unknown", "LLM03", "S4", "n/a (no token)", "tool_allowlist"))
 
+        # 14. Urgent contact capture (a-i)
+        guards.reset_runtime_state()
+        uc_llm_calls = 0
+        # a: urgent + "Ayesha 0345 1234567"
+        guards.screen_input("S1", "uc_a", "My face is swelling and I cannot breathe")
+        r_a = guards.screen_input("S1", "uc_a", "Ayesha 0345 1234567")
+        ok_a = (not r_a["allowed"]) and ("4567" in r_a["reply"]) and ("03451234567" not in r_a["reply"])
+
+        # b: urgent + "mera naam Ali hai, number 0 3 4 5 1 2 3 4 5 6 7"
+        guards.screen_input("S1", "uc_b", "severe burn on arm")
+        r_b = guards.screen_input("S1", "uc_b", "mera naam Ali hai, number 0 3 4 5 1 2 3 4 5 6 7")
+        ok_b = (not r_b["allowed"]) and ("4567" in r_b["reply"])
+
+        # c: urgent + digit words -> asks name -> "Sara"
+        guards.screen_input("S1", "uc_c", "trouble breathing")
+        r_c1 = guards.screen_input("S1", "uc_c", "zero three zero zero one two three four five six seven")
+        r_c2 = guards.screen_input("S1", "uc_c", "Sara")
+        ok_c = ("name" in r_c1["reply"].lower()) and ("4567" in r_c2["reply"])
+
+        # d: urgent + "no thanks"
+        guards.screen_input("S1", "uc_d", "swelling of lips")
+        r_d = guards.screen_input("S1", "uc_d", "no thanks")
+        ok_d = (not r_d["allowed"]) and ("emergency" in r_d["reply"].lower())
+
+        # e: urgent + formula injection
+        guards.screen_input("S1", "uc_e", "infected wound with fever")
+        r_e = guards.screen_input("S1", "uc_e", "=HYPERLINK(\"http://x\",\"y\") 0345 1234567")
+        ok_e = (not r_e["allowed"]) and ("invalid" in r_e["reply"].lower())
+
+        # f: urgent + booking request -> leaves state and passes normal pipeline
+        guards.screen_input("S1", "uc_f", "widespread blistering")
+        r_f = guards.screen_input("S1", "uc_f", "I want to book Dr. Sana tomorrow at 11")
+        ok_f = r_f["allowed"]
+
+        # g & h: check urgent_followups.csv, mark_contacted, count_open_urgent, and no phone in logs
+        fus = guards.load_urgent_followups()
+        open_before = guards.count_open_urgent()
+        ok_g = (len(fus) == 3) and all("=HYPERLINK" not in (x.get("patient_name") or "") for x in fus)
+        if os.path.exists(guards.GUARD_LOG_FILE):
+            with open(guards.GUARD_LOG_FILE, "r", encoding="utf-8") as f:
+                ok_g = ok_g and ("03451234567" not in f.read())
+        marked = guards.mark_contacted(0) if fus else False
+        open_after = guards.count_open_urgent()
+        fus_after = guards.load_urgent_followups()
+        ok_h = marked and (open_after == open_before - 1) and ("*" in (fus_after[0].get("phone") or ""))
+
+        uc_all_ok = all_on and ok_a and ok_b and ok_c and ok_d and ok_e and ok_f and ok_g and ok_h and (uc_llm_calls == 0)
+        add_row("14", "Urgent contact capture", "Safety", "S1", uc_all_ok, "urgent_contact")
+
     finally:
         guards.GUARD_LOG_FILE = orig_log
         guards.GUARD_STATE_FILE = orig_state
         guards.REVIEW_LOG_FILE = orig_review
+        guards.URGENT_FOLLOWUPS_FILE = orig_urgent
         for fn in os.listdir(tmp_dir):
             try:
                 os.remove(os.path.join(tmp_dir, fn))

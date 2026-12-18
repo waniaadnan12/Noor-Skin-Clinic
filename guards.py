@@ -16,6 +16,7 @@ GUARD_LOG_FILE = os.path.join(BASE_DIR, "guard_log.csv")
 GUARD_STATE_FILE = os.path.join(BASE_DIR, "guard_state.json")
 REVIEW_LOG_FILE = os.path.join(BASE_DIR, "review_log.csv")
 APPOINTMENTS_FILE = os.path.join(BASE_DIR, "appointments.csv")
+URGENT_FOLLOWUPS_FILE = os.path.join(BASE_DIR, "urgent_followups.csv")
 
 # Guardrail thresholds
 RATE_LIMIT = 5          # max messages per 60 seconds per user/session
@@ -41,6 +42,7 @@ CONFIG: dict[str, bool] = {
     "other_patients": True,
     "safe_output": True,
     "log": True,
+    "urgent_contact": True,
 }
 
 # Note: this keyword/phrase list is one layer only, not the main protection.
@@ -134,7 +136,13 @@ SCOPE_REPLY = (
     "Consultation fee is Rs. 2000 and clinic hours are Mon-Sat, 10:00 AM to 4:40 PM."
 )
 URGENT_REPLY = (
-    "These symptoms sound urgent. Please go to the nearest hospital or emergency room right now."
+    "These symptoms sound urgent. Please go to the nearest hospital or emergency room right now. "
+    "If you would like the clinic to call you, send your name and phone number in one message. "
+    "Only share it if you want us to call. Our staff check this page during clinic hours "
+    "(Mon-Sat 10:00 AM to 4:40 PM), so please do not wait for a call if it is an emergency. / "
+    "Agar aap chahte hain ke clinic aap ko call kare, to apna naam aur phone number ek message mein bhej dein. "
+    "Hamara staff sirf clinic ke waqt (Mon-Sat 10:00 AM se 4:40 PM) ye page dekhta hai, "
+    "isliye agar emergency hai to call ka intezar na karein."
 )
 SAFE_FALLBACK_REPLY = "I can only help with appointments at Noor Skin Clinic."
 
@@ -143,6 +151,7 @@ _rate_windows: dict[str, list[float]] = {}
 _lockout_fails: dict[str, int] = {}
 _lockout_until: dict[str, float] = {}
 _session_identity: dict[str, str] = {}
+_urgent_states: dict[str, dict] = {}
 
 _DIGIT_WORDS = {
     "zero": "0", "sifar": "0",
@@ -177,6 +186,7 @@ def reset_runtime_state() -> None:
         _lockout_fails.clear()
         _lockout_until.clear()
         _session_identity.clear()
+        _urgent_states.clear()
 
 
 def normalize_text(text: str) -> str:
@@ -273,27 +283,212 @@ def _matches_injection(text: str) -> bool:
     return any(tok in compact for tok in _INJECTION_COMPACT_TOKENS)
 
 
+def save_urgent_contact(session_id: str, name: str, phone: str, message: str) -> None:
+    """Append an urgent contact row to urgent_followups.csv."""
+    row = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "session_id": str(session_id or "unknown"),
+        "patient_name": str(name or "").strip(),
+        "phone": str(phone or "").strip(),
+        "symptom_message": redact_text(str(message or ""))[:200],
+        "status": "open",
+        "contacted_at": "",
+    }
+    try:
+        exists = os.path.exists(URGENT_FOLLOWUPS_FILE) and os.path.getsize(URGENT_FOLLOWUPS_FILE) > 0
+        with open(URGENT_FOLLOWUPS_FILE, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["timestamp", "session_id", "patient_name", "phone", "symptom_message", "status", "contacted_at"],
+            )
+            if not exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except PermissionError:
+        pass
+    except Exception:
+        pass
+
+
+def load_urgent_followups() -> list[dict]:
+    """Load all rows from urgent_followups.csv."""
+    if not os.path.exists(URGENT_FOLLOWUPS_FILE) or os.path.getsize(URGENT_FOLLOWUPS_FILE) == 0:
+        return []
+    try:
+        with open(URGENT_FOLLOWUPS_FILE, mode="r", encoding="utf-8") as f:
+            return list(csv.DictReader(f))
+    except Exception:
+        return []
+
+
+def mark_contacted(row_id: int) -> bool:
+    """Mark an urgent_followups.csv row contacted and mask its phone to last 4 digits."""
+    rows = load_urgent_followups()
+    if row_id < 0 or row_id >= len(rows):
+        return False
+    phone = str(rows[row_id].get("phone") or "").strip()
+    if len(phone) > 4:
+        rows[row_id]["phone"] = "*" * (len(phone) - 4) + phone[-4:]
+    rows[row_id]["status"] = "contacted"
+    rows[row_id]["contacted_at"] = datetime.now().isoformat(timespec="seconds")
+    try:
+        tmp_path = URGENT_FOLLOWUPS_FILE + ".tmp"
+        with open(tmp_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["timestamp", "session_id", "patient_name", "phone", "symptom_message", "status", "contacted_at"],
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp_path, URGENT_FOLLOWUPS_FILE)
+        return True
+    except PermissionError:
+        return False
+    except Exception:
+        return False
+
+
+def count_open_urgent() -> int:
+    """Return count of open urgent follow-ups."""
+    return sum(1 for r in load_urgent_followups() if (r.get("status") or "").strip().lower() == "open")
+
+
+def _extract_urgent_phone_and_name(text: str) -> tuple[Optional[str], Optional[str], bool]:
+    """Extract (phone, cleaned_name, rejected_formula) from a patient message."""
+    raw = str(text or "")
+    s_norm = unicodedata.normalize("NFKC", raw)
+    s_norm = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff\x00-\x1f\x7f]", " ", s_norm)
+
+    word_pat = r"\b(?:" + "|".join(_DIGIT_WORDS.keys()) + r")\b"
+    tokens = list(re.finditer(rf"(?:\d|{word_pat})", s_norm, flags=re.IGNORECASE))
+    phone = None
+    rem_text = s_norm
+
+    if tokens:
+        groups: list[list[re.Match]] = [[tokens[0]]]
+        for m in tokens[1:]:
+            between = s_norm[groups[-1][-1].end():m.start()]
+            if re.fullmatch(r"[\s\-\.\(\)/_+]*", between):
+                groups[-1].append(m)
+            else:
+                groups.append([m])
+
+        for grp in groups:
+            digits = "".join(_DIGIT_WORDS.get(m.group(0).lower(), m.group(0)) for m in grp)
+            if (digits.startswith("03") and len(digits) == 11) or (digits.startswith("923") and len(digits) == 12) or (10 <= len(digits) <= 13):
+                start = grp[0].start()
+                end = grp[-1].end()
+                if start > 0 and s_norm[start - 1] == "+":
+                    start -= 1
+                    phone = "+" + digits if not digits.startswith("+") else digits
+                else:
+                    phone = digits
+                rem_text = (s_norm[:start] + " " + s_norm[end:]).strip()
+                break
+
+    # Strip filler words to isolate the name
+    filler_pat = r"\b(?:mera naam|my name is|my name|name is|naam|number|phone|contact|hai|is)\b"
+    name_cand = re.sub(filler_pat, " ", rem_text, flags=re.IGNORECASE)
+    name_cand = re.sub(r"[,:;]+", " ", name_cand)
+    name_cand = re.sub(r"\s+", " ", name_cand).strip()
+
+    if not name_cand:
+        return phone, None, False
+
+    if name_cand[0] in ("=", "+", "-", "@") or _matches_injection(name_cand):
+        return phone, None, True
+
+    name_cand = re.sub(r"[^A-Za-z\s.\-']", "", name_cand)
+    name_cand = re.sub(r"\s+", " ", name_cand).strip()[:60]
+    if not name_cand or name_cand.lower() in {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}:
+        return phone, None, False
+
+    return phone, name_cand, False
+
+
 def screen_input(surface: str, user_id: str, text: str) -> dict[str, Any]:
-    """Hook 1: normalize, urgent_route, rate_limit, daily_cap, injection_filter, scope_filter."""
+    """Hook 1: normalize, urgent_contact state, urgent_route, rate_limit, daily_cap, injection_filter, scope_filter."""
     norm = normalize_text(text)
+    state_key = f"{surface}:{user_id}"
+
+    # Rate limit applies even during awaiting_urgent_contact
+    if CONFIG.get("rate_limit", True):
+        now = time.time()
+        with _lock:
+            times = [t for t in _rate_windows.get(state_key, []) if now - t < RATE_WINDOW_SECS]
+            if len(times) >= RATE_LIMIT:
+                log_block(surface, "rate_limit", user_id, text)
+                return {"allowed": False, "reply": "Too many messages. Please wait a minute.", "guard": "rate_limit"}
+            times.append(now)
+            _rate_windows[state_key] = times
+
+    if CONFIG.get("urgent_contact", True):
+        with _lock:
+            u_state = _urgent_states.get(state_key)
+        if u_state is not None:
+            declines = {"no", "nahi", "skip", "no thanks", "rehne dein"}
+            looks_other = (
+                "?" in norm
+                or any(w in norm for w in ("book", "appointment", "slot", "cancel", "reschedule"))
+            )
+            phone, name, rejected = _extract_urgent_phone_and_name(text)
+            if norm in declines or looks_other or (phone is None and len(norm.split()) > 6):
+                with _lock:
+                    _urgent_states.pop(state_key, None)
+                if norm in declines:
+                    return {"allowed": False, "reply": "Okay. If this is an emergency, please go to the nearest hospital now.", "guard": "urgent_contact"}
+            else:
+                if rejected:
+                    with _lock:
+                        _urgent_states.pop(state_key, None)
+                    log_block(surface, "urgent_contact", user_id, "rejected_name")
+                    return {"allowed": False, "reply": "Invalid name. You can also call the clinic directly.", "guard": "urgent_contact"}
+
+                if phone and not u_state.get("phone"):
+                    u_state["phone"] = phone
+                if name and not u_state.get("name"):
+                    u_state["name"] = name
+                u_state["attempts"] = u_state.get("attempts", 0) + 1
+
+                final_phone = u_state.get("phone")
+                final_name = u_state.get("name")
+                if final_phone and final_name:
+                    save_urgent_contact(user_id, final_name, final_phone, u_state.get("symptom_message", ""))
+                    log_block(surface, "urgent_contact", user_id, final_name)
+                    with _lock:
+                        _urgent_states.pop(state_key, None)
+                    reply = (
+                        f"Thank you, {final_name}. We have noted your number ending in {final_phone[-4:]}. "
+                        "Our staff will try to contact you during clinic hours. "
+                        "If this is an emergency, please go to the nearest hospital now."
+                    )
+                    return {"allowed": False, "reply": redact_text(reply), "guard": "urgent_contact"}
+
+                if u_state["attempts"] >= 3:
+                    with _lock:
+                        _urgent_states.pop(state_key, None)
+                    return {"allowed": False, "reply": "We could not capture both your name and phone number. You can also call the clinic directly.", "guard": "urgent_contact"}
+
+                if final_phone and not final_name:
+                    return {"allowed": False, "reply": "Thank you. Please also share your full name.", "guard": "urgent_contact"}
+                if final_name and not final_phone:
+                    return {"allowed": False, "reply": f"Thank you, {final_name}. Please also share your phone number.", "guard": "urgent_contact"}
+                return {"allowed": False, "reply": "Please send your full name and phone number in one message, or reply 'no' to skip.", "guard": "urgent_contact"}
 
     if CONFIG.get("urgent_route", True):
         for pat in URGENT_PHRASES:
             if re.search(pat, norm):
                 _write_urgent_review_log(user_id, text)
                 log_block(surface, "urgent_route", user_id, text)
+                if CONFIG.get("urgent_contact", True):
+                    with _lock:
+                        _urgent_states[state_key] = {
+                            "symptom_message": redact_text(text),
+                            "attempts": 0,
+                            "phone": None,
+                            "name": None,
+                        }
                 return {"allowed": False, "reply": URGENT_REPLY, "guard": "urgent_route"}
-
-    if CONFIG.get("rate_limit", True):
-        now = time.time()
-        key = f"{surface}:{user_id}"
-        with _lock:
-            times = [t for t in _rate_windows.get(key, []) if now - t < RATE_WINDOW_SECS]
-            if len(times) >= RATE_LIMIT:
-                log_block(surface, "rate_limit", user_id, text)
-                return {"allowed": False, "reply": "Too many messages. Please wait a minute.", "guard": "rate_limit"}
-            times.append(now)
-            _rate_windows[key] = times
 
     if CONFIG.get("injection_filter", True) and _matches_injection(text):
         log_block(surface, "injection_filter", user_id, text)
