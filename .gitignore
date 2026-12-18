@@ -26,5 +26,8 @@ backup_hourly/
 backup_before_dates/
 temp_test_run/
 injection_report.txt
+guard_log.csv
+guard_state.json
+guard_report.txt
 
 .agents/ 

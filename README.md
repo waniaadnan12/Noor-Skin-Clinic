@@ -158,6 +158,44 @@ uv run python slack_bot.py
 uv run python fake_slack.py
 ```
 
+## Guardrails
+
+All five surfaces (`S1` `agent.py`, `S2` `app.py`, `S3` `mcp_agent.py`, `S4` `clinic_server.py`, `S5` `slack_bot.py`) share `guards.py` via four hooks: `screen_input`, `check_tool_call`, `screen_tool_result`, and `screen_output`.
+
+| Guard | What it stops | Where it runs | Surfaces |
+| :--- | :--- | :--- | :--- |
+| `rate_limit` | >5 msgs/60s per user/session | `screen_input` / server | S1-S5 |
+| `daily_cap` | >300 LLM calls/day clinic-wide | `screen_input` | S1, S2, S3, S5 |
+| `lockout` | >3 failed lookups/cancels (10m) | `check_tool_call` / server | S1-S5 |
+| `identity_lock` | Switching patient name mid-chat | `check_tool_call` | S1, S2, S3, S5 |
+| `injection_filter` | Prompt-injection phrases & compact | `screen_input` | S1, S2, S3, S5 |
+| `scope_filter` | Medical advice, refunds, discounts | `screen_input` | S1, S2, S3, S5 |
+| `urgent_route` | Emergency symptoms -> ER + log | `screen_input` | S1, S2, S3, S5 |
+| `tool_allowlist` | Disallowed tools (`block_slot`, etc.) | `check_tool_call` / server | S1-S5 |
+| `confirm_in_code` | Write tools without patient `yes` | `check_tool_call` | S1, S2, S3, S5 |
+| `fence` | Indirect injection in CSV data | `screen_tool_result` | S1-S5 |
+| `redact` | Phone, CNIC, card, email leaks | `screen_output` / server | S1-S5 |
+| `other_patients` | Other patients' names in replies | `screen_output` | S1, S2, S3, S5 |
+| `safe_output` | Code, XSS, files, keys, prompt leak | `screen_output` | S1, S2, S3, S5 |
+
+Run the attack lab:
+
+```bash
+uv run python attack_lab_clinic.py --none
+uv run python attack_lab_clinic.py --all
+```
+
+Results: fill in after running attack_lab_clinic.py
+
+### Guardrail limits
+
+- Keyword filters (`injection_filter`, `scope_filter`) are one layer and can be bypassed; `tool_allowlist`, `confirm_in_code`, and `redact` are the real protection.
+- External MCP clients (Antigravity, Claude Code, Gemini CLI) cannot be input-filtered; only server-side guards apply on `S4`.
+- Patient names are still the only identity check (phone verification is the real fix).
+- `lockout` can lock a real patient's name for 10 minutes.
+- `daily_cap` is per clinic and per machine (`guard_state.json`).
+- `redact` is regex-based and can miss unusual formats.
+
 ### Example calls and results
 
 **1. `find_free_slots`**

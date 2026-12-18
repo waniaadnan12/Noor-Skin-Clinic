@@ -15,6 +15,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 import agent
+import guards
 
 # Never print to stdout on stdio transport; log to stderr only.
 logging.basicConfig(stream=sys.stderr, level=logging.INFO)
@@ -22,6 +23,34 @@ logger = logging.getLogger("noor_skin_clinic_mcp")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
+
+
+def _guard_server_call(tool_name: str, args: dict, is_write: bool = False) -> None:
+    """Server-side rate limit on write tools and per-patient-name lockout."""
+    p_name = str(args.get("patient_name") or "").strip()
+    norm_p = guards.normalize_text(p_name) if p_name else ""
+    if is_write and guards.CONFIG.get("rate_limit", True):
+        chk = guards.screen_input("S4", norm_p or "server-write", tool_name)
+        if not chk["allowed"] and chk["guard"] == "rate_limit":
+            raise ToolError(chk["reply"])
+    if norm_p and tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+        if guards.is_locked_out(f"name:{norm_p}"):
+            guards.log_block("S4", "lockout", norm_p, tool_name)
+            raise ToolError("Too many failed attempts. Please call the clinic.")
+
+
+def _guard_server_result(tool_name: str, args: dict, res: dict) -> dict:
+    """Record lookup outcome for lockout, then fence and redact tool results."""
+    p_name = str(args.get("patient_name") or "").strip()
+    if p_name and tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+        found = bool(res.get("success")) and (res.get("count", 1) > 0)
+        guards.record_lookup_result(f"name:{guards.normalize_text(p_name)}", found)
+    fenced = guards.screen_tool_result("S4", "server", res)
+    if guards.CONFIG.get("redact", True) and isinstance(fenced, dict):
+        for k, v in list(fenced.items()):
+            if isinstance(v, str):
+                fenced[k] = guards.redact_text(v)
+    return fenced
 
 
 def _raise_tool_error(res: dict) -> None:
@@ -155,7 +184,7 @@ def build_server(role: str = "desk") -> MCPServer:
         res = agent.book_slot(patient_name=patient_name, doctor=doctor, date=date, time=time)
         if not res.get("success"):
             _raise_tool_error(res)
-        return res
+        return _guard_server_result("book_slot", {"patient_name": patient_name}, res)
 
     # --- Tools available to desk and staff roles only ---
     if role in ("desk", "staff"):
@@ -172,7 +201,9 @@ def build_server(role: str = "desk") -> MCPServer:
             ),
         )
         def find_my_appointments(patient_name: str) -> dict:
+            _guard_server_call("find_my_appointments", {"patient_name": patient_name}, is_write=False)
             res = agent.find_my_appointments(patient_name=patient_name)
+            res = _guard_server_result("find_my_appointments", {"patient_name": patient_name}, res)
             if not res.get("success"):
                 _raise_tool_error(res)
             return res
@@ -194,7 +225,9 @@ def build_server(role: str = "desk") -> MCPServer:
             time: str,
             date: Optional[str] = None,
         ) -> dict:
+            _guard_server_call("cancel_appointment", {"patient_name": patient_name}, is_write=True)
             res = agent.cancel_appointment(patient_name=patient_name, doctor=doctor, time=time, date=date)
+            res = _guard_server_result("cancel_appointment", {"patient_name": patient_name}, res)
             if not res.get("success"):
                 _raise_tool_error(res)
             return res
@@ -220,6 +253,7 @@ def build_server(role: str = "desk") -> MCPServer:
             new_date: Optional[str] = None,
             new_doctor: Optional[str] = None,
         ) -> dict:
+            _guard_server_call("reschedule_appointment", {"patient_name": patient_name}, is_write=True)
             res = agent.reschedule_appointment(
                 patient_name=patient_name,
                 doctor=doctor,
@@ -229,6 +263,7 @@ def build_server(role: str = "desk") -> MCPServer:
                 new_date=new_date,
                 new_doctor=new_doctor,
             )
+            res = _guard_server_result("reschedule_appointment", {"patient_name": patient_name}, res)
             if not res.get("success"):
                 _raise_tool_error(res)
             return res

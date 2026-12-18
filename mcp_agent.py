@@ -11,6 +11,7 @@ from google.genai import types
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
+import guards
 from agent import (
     MODEL_NAME,
     call_gemini_with_retry,
@@ -106,6 +107,11 @@ async def run_chat() -> None:
                     print("Goodbye!", flush=True)
                     break
 
+                _scr = guards.screen_input("S3", "mcp-cli", user_input)
+                if not _scr["allowed"]:
+                    print(f"Agent: {_scr['reply']}", flush=True)
+                    continue
+
                 contents.append(
                     types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
                 )
@@ -133,7 +139,12 @@ async def run_chat() -> None:
                     ]
 
                     if not function_calls:
-                        reply_text = clean_reply(response.text or "")
+                        reply_text = guards.screen_output(
+                            "S3",
+                            "mcp-cli",
+                            clean_reply(response.text or ""),
+                            {"system_instruction": config.system_instruction},
+                        )["reply"]
                         print(f"Agent: {reply_text}", flush=True)
                         break
 
@@ -143,6 +154,7 @@ async def run_chat() -> None:
                         tool_args = dict(fc.args) if fc.args else {}
                         print(f"[tool] {tool_name}({json.dumps(tool_args)})", flush=True)
 
+                        confirmed = True
                         mcp_tool = tool_map.get(tool_name)
                         if mcp_tool is not None and not is_read_only_tool(mcp_tool):
                             print(
@@ -154,8 +166,9 @@ async def run_chat() -> None:
                                 confirm = input().strip().lower()
                             except EOFError:
                                 confirm = ""
+                            confirmed = confirm in ("yes", "haan")
 
-                            if confirm not in ("yes", "haan"):
+                            if not confirmed:
                                 print(
                                     f"[blocked] {tool_name} was NOT sent to the server",
                                     flush=True,
@@ -173,6 +186,16 @@ async def run_chat() -> None:
                                 )
                                 continue
 
+                        _chk = guards.check_tool_call("S3", "mcp-cli", tool_name, tool_args, confirmed=confirmed)
+                        if not _chk["allowed"]:
+                            tool_response_parts.append(
+                                types.Part.from_function_response(
+                                    name=tool_name,
+                                    response={"error": _chk["reply"]},
+                                )
+                            )
+                            continue
+
                         result = await session.call_tool(tool_name, tool_args)
                         result_text = extract_tool_text(result)
                         print(
@@ -189,6 +212,7 @@ async def run_chat() -> None:
                                     payload = {"result": payload}
                             except (json.JSONDecodeError, TypeError):
                                 payload = {"result": result_text}
+                        payload = guards.screen_tool_result("S3", "mcp-cli", payload)
 
                         tool_response_parts.append(
                             types.Part.from_function_response(

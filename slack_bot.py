@@ -26,6 +26,7 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 import agent
+import guards
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
@@ -104,6 +105,13 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         print("Error: GEMINI_API_KEY or CLINIC_SERVER_TOKEN missing.", file=sys.stderr)
         return
 
+    scr = guards.screen_input("S5", user_id, combined_text)
+    if not scr["allowed"]:
+        reply_text = _to_slack_mrkdwn(scr["reply"])
+        print(f"[Slack Reply -> {thread_key}]: {reply_text}")
+        say(text=reply_text, thread_ts=thread_ts)
+        return
+
     client = _get_gemini_client(api_key)
     mcp_tools = asyncio.run(_call_mcp_async(mcp_token))
     gemini_tools = _mcp_tools_to_gemini(mcp_tools)
@@ -133,6 +141,12 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
         if not fn_calls:
             reply_text = _to_slack_mrkdwn(agent.clean_reply(response.text or ""))
+            reply_text = guards.screen_output(
+                "S5",
+                user_id,
+                reply_text,
+                {"system_instruction": sys_inst},
+            )["reply"]
             with _state_lock:
                 _thread_histories[thread_key] = history
             print(f"[Slack Reply -> {thread_key}]: {reply_text}")
@@ -166,7 +180,16 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                 say(text=confirm_msg, thread_ts=thread_ts)
                 return
 
+            chk = guards.check_tool_call("S5", user_id, fn_name, fn_args, confirmed=False)
+            if not chk["allowed"] and chk["guard"] != "confirm_in_code":
+                tool_responses.append(types.Part.from_function_response(
+                    name=fn_name,
+                    response={"error": chk["reply"]},
+                ))
+                continue
+
             result_text = asyncio.run(_call_mcp_async(mcp_token, fn_name, fn_args))
+            result_text = guards.screen_tool_result("S5", user_id, result_text)
             tool_responses.append(types.Part.from_function_response(
                 name=fn_name,
                 response={"result": result_text},

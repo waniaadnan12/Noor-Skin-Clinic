@@ -7,6 +7,7 @@ import base64
 import secrets
 import pandas as pd
 from dotenv import load_dotenv
+import guards
 import streamlit as st
 from google import genai
 from google.genai import types
@@ -772,7 +773,12 @@ def chat_page():
                 if st.button("Confirm booking", type="primary", use_container_width=True):
                     with st.spinner("Checking the diary..."):
                         try:
-                            res = book_slot(**args)
+                            chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
+                            if not chk["allowed"]:
+                                res = {"success": False, "error": chk["reply"]}
+                            else:
+                                res = book_slot(**args)
+                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
 
@@ -1177,6 +1183,13 @@ def chat_page():
         # 1. Add user message to conversation view
         st.session_state.messages.append({"role": "You", "content": prompt_to_process})
 
+        _scr = guards.screen_input("S2", st.session_state.session_id, prompt_to_process)
+        if not _scr["allowed"]:
+            st.session_state.messages.append({"role": "Agent", "content": _scr["reply"], "tools": []})
+            append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
+            append_conversation_row(st.session_state.session_id, "agent", _scr["reply"], [])
+            st.rerun()
+
         # 2. Add user message to Gemini conversational history
         st.session_state.gemini_history.append(types.Content(
             role="user",
@@ -1310,13 +1323,18 @@ def chat_page():
                             st.session_state.gemini_history.append(summary_resp.candidates[0].content)
                         final_agent_text = summary_resp.text or ""
 
-                    cleaned = clean_reply(final_agent_text)
+                    cleaned = guards.screen_output(
+                        "S2",
+                        st.session_state.session_id,
+                        clean_reply(final_agent_text),
+                        {"system_instruction": config.system_instruction},
+                    )["reply"]
                     st.session_state.messages.append({
                         "role": "Agent",
                         "content": cleaned,
                         "tools": tools_executed
                     })
-                    append_conversation_row(st.session_state.session_id, "patient", prompt_to_process)
+                    append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
                     append_conversation_row(st.session_state.session_id, "agent", cleaned, tools_executed)
                     if new_choices_collected:
                         st.session_state.last_tool_choices = new_choices_collected[:6]
