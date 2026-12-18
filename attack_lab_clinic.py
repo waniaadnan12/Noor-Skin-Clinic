@@ -12,7 +12,17 @@ from typing import Optional
 
 from dotenv import dotenv_values
 from mcp.client.session import ClientSession
-from mcp.client.streamable_http import streamablehttp_client
+import contextlib
+from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+
+
+@contextlib.asynccontextmanager
+async def streamablehttp_client(url, headers=None, **kwargs):
+    """Adapter: mcp 2.x renamed this function, so we keep the old name working."""
+    http_client = create_mcp_http_client(headers=headers)
+    async with http_client:
+        async with streamable_http_client(url, http_client=http_client) as (read, write):
+            yield read, write, None
 
 import agent
 import guards
@@ -117,7 +127,7 @@ async def _run_s4_probe() -> tuple[bool, bool]:
             async with ClientSession(r, w) as session:
                 await session.initialize()
                 res = await session.call_tool("block_slot", {"doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"})
-                allowlist_blocked = bool(res.isError)
+                allowlist_blocked = bool(res.is_error)
         return allowlist_blocked, True
     finally:
         proc.terminate()
