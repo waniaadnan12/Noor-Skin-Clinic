@@ -44,6 +44,7 @@ os.environ["GEMINI_API_KEY"] = api_key
 
 # Import agent resources, instructions, tools, and helpers from agent.py
 import agent
+from clinic_rag import search_clinic_docs
 from agent import (
     find_free_slots,
     book_slot,
@@ -325,6 +326,10 @@ def format_tool_step_start(fn_name: str, fn_args: dict) -> str:
             parts.append(f"at {target_t}" if target_dt else f"to {target_t}")
         return " ".join(parts) + "..."
 
+    if fn_name == "search_clinic_docs":
+        q = args.get("query", "")
+        return f"Searching our clinic information: {q}"
+
     return f"Running {fn_name}..."
 
 def format_tool_step_result(fn_name: str, fn_args: dict, result: dict) -> str:
@@ -354,6 +359,10 @@ def format_tool_step_result(fn_name: str, fn_args: dict, result: dict) -> str:
         if count == 1:
             return "Found 1 appointment"
         return f"Found {count} appointments"
+
+    if fn_name == "search_clinic_docs":
+        cnt = result.get("count", 0)
+        return f"Found {cnt} matching section(s)" if cnt else "No matching clinic info found"
 
     return "Done"
 
@@ -431,6 +440,10 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
             return f"Patient chose to keep appointment at {old_t}"
         else:
             return f"Reschedule check for {pat}: {result.get('error', 'Could not reschedule appointment')}"
+
+    elif fn_name == "search_clinic_docs":
+        q = fn_args.get("query", "")
+        return f"Searching our clinic information: {q}"
 
     return f"Ran tool {fn_name}"
 
@@ -793,7 +806,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -841,7 +854,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -913,7 +926,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -963,7 +976,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -1049,7 +1062,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -1107,7 +1120,7 @@ def chat_page():
 
                         client = genai.Client(api_key=api_key)
                         config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
                             system_instruction=get_system_instruction(get_clinic_now()),
                             temperature=0.0
@@ -1210,9 +1223,9 @@ def chat_page():
             try:
                 client = genai.Client(api_key=api_key)
                 config = types.GenerateContentConfig(
-                    tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
+                    tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    system_instruction=get_system_instruction(get_clinic_now()),
+                    system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True),
                     temperature=0.0
                 )
 
@@ -1222,6 +1235,7 @@ def chat_page():
                     "find_my_appointments": find_my_appointments,
                     "cancel_appointment": cancel_appointment,
                     "reschedule_appointment": reschedule_appointment,
+                    "search_clinic_docs": search_clinic_docs,
                 }
 
                 for turn in range(5):
@@ -1249,8 +1263,13 @@ def chat_page():
                                 for fc in other_calls:
                                     fc_args = fc.args or {}
                                     status.write(format_tool_step_start(fc.name, fc_args))
-                                    fn = tool_map.get(fc.name)
-                                    res = fn(**fc_args) if fn else {"error": f"Unknown tool '{fc.name}'"}
+                                    chk = guards.check_tool_call("S2", st.session_state.session_id, fc.name, fc_args, confirmed=True)
+                                    if not chk["allowed"]:
+                                        res = {"success": False, "error": chk["reply"]}
+                                    else:
+                                        fn = tool_map.get(fc.name)
+                                        res = fn(**fc_args) if fn else {"error": f"Unknown tool '{fc.name}'"}
+                                    res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                                     if fc.name in ("find_free_slots", "find_my_appointments"):
                                         status.write(format_tool_step_result(fc.name, fc_args, res))
                                     tools_executed.append(format_tool_call_plain(fc.name, fc_args, res))
@@ -1284,10 +1303,14 @@ def chat_page():
                                 fn_args = fn_call.args or {}
 
                                 status.write(format_tool_step_start(fn_name, fn_args))
-                                if fn_name in tool_map:
+                                chk = guards.check_tool_call("S2", st.session_state.session_id, fn_name, fn_args, confirmed=True)
+                                if not chk["allowed"]:
+                                    result = {"success": False, "error": chk["reply"]}
+                                elif fn_name in tool_map:
                                     result = tool_map[fn_name](**fn_args)
                                 else:
                                     result = {"error": f"Unknown tool '{fn_name}'"}
+                                result = guards.screen_tool_result("S2", st.session_state.session_id, result)
 
                                 if fn_name in ("find_free_slots", "find_my_appointments"):
                                     status.write(format_tool_step_result(fn_name, fn_args, result))

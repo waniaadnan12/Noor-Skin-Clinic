@@ -204,6 +204,20 @@ Results: fill in after running attack_lab_clinic.py
 - Phone numbers are not verified (a patient could type someone else's number).
 - Clicking **Mark contacted** in the admin console marks the row `contacted` and masks the stored phone number to its last 4 digits.
 
+## RAG: clinic documents
+
+- **What it is:** When a patient asks about clinic details (timings, doctors, fees, payment, what to bring, cancellation rules, location, contact, or chat limits), the agent searches `clinic_docs/` with `search_clinic_docs`, answers only from the returned pieces, and ends with `Source: <title>`.
+- **Why keyword search:** We use plain-Python keyword search with AI-chosen English keywords (and up to 1 retry, enforced in code via `SEARCH_LIMIT = 2`), boosted by bilingual English + Roman Urdu `Also asked as:` lines. Vector embeddings are not needed for a small set of clinic docs, and live slot availability always comes from the booking tools (`find_free_slots`), never from documents.
+- **Folder layout:** `clinic_docs/` is searched and committed; `clinic_docs_staff/` is gitignored and never searched.
+- **How to add or edit a document:** Keep `# Title` at line 1, use `## ` headings, include an `Also asked as:` line under each heading, and never put medical advice, patient data, or live slot availability in the docs.
+- **Run the RAG check:**
+
+```bash
+uv run python rag_check.py
+```
+
+- **Limits:** Keyword search can miss unusual wording; answers depend on the documents being accurate and up to date; sample content must be replaced with the clinic's real details; the `search_clinic_docs` tool is available only in the terminal agent (`agent.py`) and Streamlit (`app.py`), not yet in `clinic_server.py`, `mcp_agent.py`, or `slack_bot.py`.
+
 ### Example calls and results
 
 **1. `find_free_slots`**

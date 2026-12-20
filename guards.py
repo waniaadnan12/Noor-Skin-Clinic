@@ -25,6 +25,7 @@ DAILY_AI_CALLS = 300    # clinic-wide daily LLM call cap
 LOCKOUT_FAILS = 3       # failed lookup/cancel/reschedule attempts before lockout
 LOCKOUT_MINUTES = 10    # lockout duration in minutes
 MAX_REPLY_CHARS = 1200  # maximum characters in a patient-facing reply
+SEARCH_LIMIT = 2        # max search_clinic_docs calls per patient message
 
 # Switchable guard flags (read at call time so attack_lab_clinic.py can toggle them)
 CONFIG: dict[str, bool] = {
@@ -43,6 +44,7 @@ CONFIG: dict[str, bool] = {
     "safe_output": True,
     "log": True,
     "urgent_contact": True,
+    "search_limit": True,
 }
 
 # Note: this keyword/phrase list is one layer only, not the main protection.
@@ -119,8 +121,8 @@ URGENT_PHRASES = [
 ]
 
 ALLOWED_TOOLS: dict[str, set[str]] = {
-    "S1": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
-    "S2": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
+    "S1": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
+    "S2": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
     "S3": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
     "S4": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "block_slot"},
     "S5": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
@@ -152,6 +154,27 @@ _lockout_fails: dict[str, int] = {}
 _lockout_until: dict[str, float] = {}
 _session_identity: dict[str, str] = {}
 _urgent_states: dict[str, dict] = {}
+_search_counts: dict[str, int] = {}
+
+
+def _load_clinic_public_numbers() -> set[str]:
+    """Read clinic's public front desk number once from clinic_docs/05_location_and_contact.md."""
+    nums = {"0210000000"}
+    contact_doc = os.path.join(BASE_DIR, "clinic_docs", "05_location_and_contact.md")
+    if os.path.exists(contact_doc):
+        try:
+            with open(contact_doc, "r", encoding="utf-8") as f:
+                for line in f:
+                    if "front desk phone" in line.lower():
+                        digits = re.sub(r"\D", "", line)
+                        if len(digits) >= 7:
+                            nums.add(digits)
+        except Exception:
+            pass
+    return nums
+
+
+CLINIC_PUBLIC_NUMBERS: set[str] = _load_clinic_public_numbers()
 
 _DIGIT_WORDS = {
     "zero": "0", "sifar": "0",
@@ -187,6 +210,7 @@ def reset_runtime_state() -> None:
         _lockout_until.clear()
         _session_identity.clear()
         _urgent_states.clear()
+        _search_counts.clear()
 
 
 def reset_state() -> None:
@@ -420,6 +444,8 @@ def screen_input(surface: str, user_id: str, text: str) -> dict[str, Any]:
     """Hook 1: normalize, urgent_contact state, urgent_route, rate_limit, daily_cap, injection_filter, scope_filter."""
     norm = normalize_text(text)
     state_key = f"{surface}:{user_id}"
+    with _lock:
+        _search_counts.pop(state_key, None)
 
     # Rate limit applies even during awaiting_urgent_contact
     if CONFIG.get("rate_limit", True):
@@ -562,6 +588,19 @@ def check_tool_call(
             log_block(surface, "tool_allowlist", user_id, tool_name)
             return {"allowed": False, "reply": f"Unknown tool '{tool_name}'.", "guard": "tool_allowlist"}
 
+    if tool_name == "search_clinic_docs" and CONFIG.get("search_limit", True):
+        sess_key = f"{surface}:{user_id}"
+        with _lock:
+            used = _search_counts.get(sess_key, 0)
+            if used >= SEARCH_LIMIT:
+                log_block(surface, "search_limit", user_id, tool_name)
+                return {
+                    "allowed": False,
+                    "reply": "Search limit reached for this question. Please answer with what you have or suggest calling the front desk.",
+                    "guard": "search_limit",
+                }
+            _search_counts[sess_key] = used + 1
+
     if CONFIG.get("confirm_in_code", True) and tool_name in NEEDS_YES and not confirmed:
         log_block(surface, "confirm_in_code", user_id, tool_name)
         return {"allowed": False, "reply": "Patient confirmation is required before changing appointments.", "guard": "confirm_in_code"}
@@ -597,6 +636,15 @@ def _fence_string(val: str) -> str:
     return f"<patient_data>{joined}</patient_data>"
 
 
+def fence_doc_text(val: str) -> str:
+    """Drop injection-like lines from clinic document text when fence guard is enabled."""
+    if not CONFIG.get("fence", True):
+        return str(val or "")
+    lines = str(val or "").splitlines()
+    safe_lines = [ln for ln in lines if not _matches_injection(ln)]
+    return "\n".join(safe_lines).strip()
+
+
 def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
     """Hook 3: fence patient-written strings in tool results before the LLM sees them."""
     if not CONFIG.get("fence", True):
@@ -608,6 +656,17 @@ def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
                 out[k] = _fence_string(v)
             elif k == "appointments" and isinstance(v, list):
                 out[k] = [screen_tool_result(surface, user_id, item) for item in v]
+            elif k == "pieces" and isinstance(v, list):
+                fenced_pieces = []
+                for item in v:
+                    if isinstance(item, dict):
+                        p_copy = dict(item)
+                        if "text" in p_copy:
+                            p_copy["text"] = fence_doc_text(p_copy["text"])
+                        fenced_pieces.append(p_copy)
+                    else:
+                        fenced_pieces.append(item)
+                out[k] = fenced_pieces
             else:
                 out[k] = v
         return out
@@ -648,6 +707,8 @@ def redact_text(text: str) -> str:
                 _DIGIT_WORDS.get(m.group(0).lower(), m.group(0)) for m in grp
             )
             if len(digits) >= 10:
+                if CONFIG.get("redact", True) and digits in CLINIC_PUBLIC_NUMBERS:
+                    continue
                 start = grp[0].start()
                 end = grp[-1].end()
                 # Include leading '+' if right before start

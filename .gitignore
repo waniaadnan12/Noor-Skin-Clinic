@@ -30,5 +30,6 @@ guard_log.csv
 guard_state.json
 guard_report.txt
 urgent_followups.csv
+clinic_docs_staff/
 
 .agents/ 
