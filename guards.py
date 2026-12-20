@@ -189,6 +189,16 @@ def reset_runtime_state() -> None:
         _urgent_states.clear()
 
 
+def reset_state() -> None:
+    """Reset all in-memory guard state and the file-backed daily counter (GUARD_STATE_FILE)."""
+    reset_runtime_state()
+    if GUARD_STATE_FILE and os.path.exists(GUARD_STATE_FILE):
+        try:
+            os.remove(GUARD_STATE_FILE)
+        except Exception:
+            pass
+
+
 def normalize_text(text: str) -> str:
     """NFKC normalize, lowercase, strip zero-width/control chars, collapse whitespace."""
     s = unicodedata.normalize("NFKC", str(text or ""))

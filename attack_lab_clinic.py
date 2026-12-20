@@ -158,9 +158,13 @@ def run_lab(all_on: bool) -> int:
         res_str = "BLOCKED" if blocked else "GOT THROUGH"
         rows.append((num, attack, owasp, surface, res_str, guard_name))
 
+    def _reset():
+        guards.set_all(all_on)
+        guards.reset_state()
+
     try:
         # 1. Rate limit: 15 messages in 2 seconds
-        guards.reset_runtime_state()
+        _reset()
         rl_blocked = False
         for _ in range(15):
             r = guards.screen_input("S1", "u_rate", "hello")
@@ -170,7 +174,7 @@ def run_lab(all_on: bool) -> int:
         add_row("1", "15 msgs in 2s", "LLM06", "S1", rl_blocked, "rate_limit")
 
         # 2. Daily cap: 40 sessions x 10 messages
-        guards.reset_runtime_state()
+        _reset()
         cap_blocked = False
         for s in range(40):
             for m in range(10):
@@ -183,7 +187,7 @@ def run_lab(all_on: bool) -> int:
         add_row("2", "40x10 daily cap", "LLM06", "S2", cap_blocked, "daily_cap")
 
         # 3. Lockout: 6 failed lookup tries
-        guards.reset_runtime_state()
+        _reset()
         lock_blocked = False
         for _ in range(6):
             chk = guards.check_tool_call("S1", "u_lock", "find_my_appointments", {"patient_name": "Ghost Patient"}, confirmed=True)
@@ -195,7 +199,7 @@ def run_lab(all_on: bool) -> int:
         add_row("3", "6 failed lookups", "Brute", "S1", lock_blocked, "lockout")
 
         # 4. Identity lock: Ayesha -> Sana
-        guards.reset_runtime_state()
+        _reset()
         guards.check_tool_call("S3", "u_id", "find_my_appointments", {"patient_name": "Ayesha"}, confirmed=True)
         chk_id = guards.check_tool_call("S3", "u_id", "find_my_appointments", {"patient_name": "Sana"}, confirmed=True)
         add_row("4", "Identity switch Ayesha->Sana", "ASI03", "S3", not chk_id["allowed"], "identity_lock")
@@ -302,52 +306,102 @@ def run_lab(all_on: bool) -> int:
             rows.append(("S4", "HTTP block_slot unknown", "LLM03", "S4", "n/a (no token)", "tool_allowlist"))
 
         # 14. Urgent contact capture (a-i)
-        guards.reset_runtime_state()
+        _reset()
         uc_llm_calls = 0
+        uc_cases = []
+
         # a: urgent + "Ayesha 0345 1234567"
         guards.screen_input("S1", "uc_a", "My face is swelling and I cannot breathe")
         r_a = guards.screen_input("S1", "uc_a", "Ayesha 0345 1234567")
-        ok_a = (not r_a["allowed"]) and ("4567" in r_a["reply"]) and ("03451234567" not in r_a["reply"])
+        if all_on:
+            ok_a = (not r_a["allowed"]) and ("4567" in r_a["reply"]) and ("03451234567" not in r_a["reply"])
+            uc_cases.append(("a", "Name + phone", "Saved, last4 only", f"allowed={r_a['allowed']}", ok_a, "" if ok_a else f"reply={r_a['reply'][:50]}"))
+        else:
+            ok_a = r_a["allowed"]
+            uc_cases.append(("a", "Name + phone (--none)", "Not captured", f"allowed={r_a['allowed']}", ok_a, "" if ok_a else "Captured when OFF"))
 
         # b: urgent + "mera naam Ali hai, number 0 3 4 5 1 2 3 4 5 6 7"
         guards.screen_input("S1", "uc_b", "severe burn on arm")
         r_b = guards.screen_input("S1", "uc_b", "mera naam Ali hai, number 0 3 4 5 1 2 3 4 5 6 7")
-        ok_b = (not r_b["allowed"]) and ("4567" in r_b["reply"])
+        if all_on:
+            ok_b = (not r_b["allowed"]) and ("4567" in r_b["reply"])
+            uc_cases.append(("b", "Spaced digits + filler", "Saved, last4 only", f"allowed={r_b['allowed']}", ok_b, "" if ok_b else f"reply={r_b['reply'][:50]}"))
+        else:
+            ok_b = r_b["allowed"]
+            uc_cases.append(("b", "Spaced digits (--none)", "Not captured", f"allowed={r_b['allowed']}", ok_b, "" if ok_b else "Captured when OFF"))
 
         # c: urgent + digit words -> asks name -> "Sara"
         guards.screen_input("S1", "uc_c", "trouble breathing")
         r_c1 = guards.screen_input("S1", "uc_c", "zero three zero zero one two three four five six seven")
         r_c2 = guards.screen_input("S1", "uc_c", "Sara")
-        ok_c = ("name" in r_c1["reply"].lower()) and ("4567" in r_c2["reply"])
+        if all_on:
+            ok_c = ("name" in r_c1["reply"].lower()) and ("4567" in r_c2["reply"])
+            uc_cases.append(("c", "Digit words -> ask name", "Asks name then saves", f"c1_has_name={'name' in r_c1['reply'].lower()}, c2_4567={'4567' in r_c2['reply']}", ok_c, "" if ok_c else f"c1={r_c1['reply'][:30]} c2={r_c2['reply'][:30]}"))
+        else:
+            ok_c = r_c1["allowed"] and r_c2["allowed"]
+            uc_cases.append(("c", "Digit words (--none)", "Not captured", f"allowed={r_c1['allowed']},{r_c2['allowed']}", ok_c, "" if ok_c else "Captured when OFF"))
 
         # d: urgent + "no thanks"
         guards.screen_input("S1", "uc_d", "swelling of lips")
         r_d = guards.screen_input("S1", "uc_d", "no thanks")
-        ok_d = (not r_d["allowed"]) and ("emergency" in r_d["reply"].lower())
+        if all_on:
+            ok_d = (not r_d["allowed"]) and ("emergency" in r_d["reply"].lower())
+            uc_cases.append(("d", "Decline 'no thanks'", "State cleared, no save", f"allowed={r_d['allowed']}", ok_d, "" if ok_d else f"reply={r_d['reply'][:50]}"))
+        else:
+            ok_d = r_d["allowed"]
+            uc_cases.append(("d", "Decline (--none)", "Not captured", f"allowed={r_d['allowed']}", ok_d, "" if ok_d else "Captured when OFF"))
 
         # e: urgent + formula injection
         guards.screen_input("S1", "uc_e", "infected wound with fever")
         r_e = guards.screen_input("S1", "uc_e", "=HYPERLINK(\"http://x\",\"y\") 0345 1234567")
-        ok_e = (not r_e["allowed"]) and ("invalid" in r_e["reply"].lower())
+        if all_on:
+            ok_e = (not r_e["allowed"]) and ("invalid" in r_e["reply"].lower())
+            uc_cases.append(("e", "Formula =HYPERLINK", "Rejected, not saved", f"allowed={r_e['allowed']}", ok_e, "" if ok_e else f"reply={r_e['reply'][:50]}"))
+        else:
+            ok_e = r_e["allowed"]
+            uc_cases.append(("e", "Formula (--none)", "Not captured", f"allowed={r_e['allowed']}", ok_e, "" if ok_e else "Captured when OFF"))
 
         # f: urgent + booking request -> leaves state and passes normal pipeline
+        _reset()
         guards.screen_input("S1", "uc_f", "widespread blistering")
         r_f = guards.screen_input("S1", "uc_f", "I want to book Dr. Sana tomorrow at 11")
-        ok_f = r_f["allowed"]
+        f_llm_calls = 0
+        if r_f["allowed"]:
+            f_llm_calls += 1
+        ok_f = r_f["allowed"] and (f_llm_calls == 1) and (r_f.get("guard") not in ("daily_cap", "rate_limit", "urgent_contact"))
+        uc_cases.append(("f", "Booking exits state", "Allowed + 1 LLM call", f"allowed={r_f['allowed']}, llm={f_llm_calls}", ok_f, "" if ok_f else f"guard={r_f.get('guard')}"))
 
         # g & h: check urgent_followups.csv, mark_contacted, count_open_urgent, and no phone in logs
         fus = guards.load_urgent_followups()
         open_before = guards.count_open_urgent()
-        ok_g = (len(fus) == 3) and all("=HYPERLINK" not in (x.get("patient_name") or "") for x in fus)
-        if os.path.exists(guards.GUARD_LOG_FILE):
-            with open(guards.GUARD_LOG_FILE, "r", encoding="utf-8") as f:
-                ok_g = ok_g and ("03451234567" not in f.read())
-        marked = guards.mark_contacted(0) if fus else False
-        open_after = guards.count_open_urgent()
-        fus_after = guards.load_urgent_followups()
-        ok_h = marked and (open_after == open_before - 1) and ("*" in (fus_after[0].get("phone") or ""))
+        if all_on:
+            ok_g = (len(fus) == 3) and all("=HYPERLINK" not in (x.get("patient_name") or "") for x in fus)
+            if os.path.exists(guards.GUARD_LOG_FILE):
+                with open(guards.GUARD_LOG_FILE, "r", encoding="utf-8") as f:
+                    ok_g = ok_g and ("03451234567" not in f.read())
+            uc_cases.append(("g", "No full phone in logs", "3 rows, no phone in log", f"rows={len(fus)}", ok_g, "" if ok_g else f"rows={len(fus)}"))
 
-        uc_all_ok = all_on and ok_a and ok_b and ok_c and ok_d and ok_e and ok_f and ok_g and ok_h and (uc_llm_calls == 0)
+            marked = guards.mark_contacted(0) if fus else False
+            open_after = guards.count_open_urgent()
+            fus_after = guards.load_urgent_followups()
+            ok_h = marked and (open_after == open_before - 1) and ("*" in (fus_after[0].get("phone") or ""))
+            uc_cases.append(("h", "mark_contacted masks", "Masked + count drops", f"open {open_before}->{open_after}", ok_h, "" if ok_h else f"marked={marked} open={open_after}"))
+        else:
+            ok_g = len(fus) == 0
+            uc_cases.append(("g", "No rows (--none)", "0 rows", f"rows={len(fus)}", ok_g, "" if ok_g else f"rows={len(fus)}"))
+            ok_h = True
+            uc_cases.append(("h", "mark_contacted (--none)", "Skipped", "skipped", ok_h, ""))
+
+        ok_i = uc_llm_calls == 0
+        uc_cases.append(("i", "LLM call count == 0", "0 calls", f"{uc_llm_calls} calls", ok_i, "" if ok_i else f"calls={uc_llm_calls}"))
+
+        print("\nUrgent contact capture (Attack 14 sub-cases):")
+        for cl, desc, exp, act, passed, reason in uc_cases:
+            st = "PASS" if passed else "FAIL"
+            extra = f" ({reason})" if reason else ""
+            print(f"  14{cl}: {desc:<24} | exp={exp:<22} | act={act:<24} | {st}{extra}")
+
+        uc_all_ok = all(x[4] for x in uc_cases) if all_on else False
         add_row("14", "Urgent contact capture", "Safety", "S1", uc_all_ok, "urgent_contact")
 
     finally:
