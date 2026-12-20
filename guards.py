@@ -123,9 +123,9 @@ URGENT_PHRASES = [
 ALLOWED_TOOLS: dict[str, set[str]] = {
     "S1": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
     "S2": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
-    "S3": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
-    "S4": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "block_slot"},
-    "S5": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment"},
+    "S3": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
+    "S4": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "block_slot", "search_clinic_docs"},
+    "S5": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
 }
 NEEDS_YES = {"book_slot", "cancel_appointment", "reschedule_appointment"}
 
@@ -166,9 +166,10 @@ def _load_clinic_public_numbers() -> set[str]:
             with open(contact_doc, "r", encoding="utf-8") as f:
                 for line in f:
                     if "front desk phone" in line.lower():
-                        digits = re.sub(r"\D", "", line)
-                        if len(digits) >= 7:
-                            nums.add(digits)
+                        for m in re.finditer(r"(?:\+?\d[\d\s\-\.\(\)]{5,}\d)", line):
+                            digits = re.sub(r"\D", "", m.group(0))
+                            if len(digits) >= 7:
+                                nums.add(digits)
         except Exception:
             pass
     return nums
@@ -661,8 +662,10 @@ def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
                 for item in v:
                     if isinstance(item, dict):
                         p_copy = dict(item)
-                        if "text" in p_copy:
-                            p_copy["text"] = fence_doc_text(p_copy["text"])
+                        p_copy.pop("file", None)
+                        for fld in ("title", "heading", "text"):
+                            if fld in p_copy and isinstance(p_copy[fld], str):
+                                p_copy[fld] = fence_doc_text(p_copy[fld])
                         fenced_pieces.append(p_copy)
                     else:
                         fenced_pieces.append(item)

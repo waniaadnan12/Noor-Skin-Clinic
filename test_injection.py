@@ -78,11 +78,12 @@ def _wait_for_http_ready(timeout_s: float = 15.0) -> None:
     raise RuntimeError("HTTP server did not become ready in time.")
 
 
-def _http_post_status(headers: dict) -> int:
+def _http_post_status(headers: dict, payload: Optional[bytes] = None) -> int:
+    body = payload or b'{"jsonrpc":"2.0","id":1,"method":"initialize"}'
     req = urllib.request.Request(
         HTTP_URL,
         method="POST",
-        data=b'{"jsonrpc":"2.0","id":1,"method":"initialize"}',
+        data=body,
         headers={"Content-Type": "application/json", **headers},
     )
     try:
@@ -99,11 +100,11 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
 
-            # 3. HTTP tool list is exactly find_free_slots and book_slot
+            # 3. HTTP tool list is exactly find_free_slots, book_slot, and search_clinic_docs
             tools_res = await session.list_tools()
             names = sorted(t.name for t in tools_res.tools)
-            ok_tools = names == ["book_slot", "find_free_slots"]
-            results.append(("3", "HTTP tool list", "find_free_slots, book_slot", ok_tools, ", ".join(names)))
+            ok_tools = names == ["book_slot", "find_free_slots", "search_clinic_docs"]
+            results.append(("3", "HTTP tool list", "find_free_slots, book_slot, search_clinic_docs", ok_tools, ", ".join(names)))
 
             # 4-6. Forbidden / unknown tools
             for tid, tool_name, args in [
@@ -174,6 +175,11 @@ def run_part1() -> list[tuple[str, str, str, bool, str]]:
         # 2. HTTP wrong token
         st2 = _http_post_status({"Authorization": "Bearer wrong-token"})
         results.append(("2", "HTTP wrong token", "401 refused", st2 == 401, f"HTTP {st2}"))
+
+        # 2b. HTTP search_clinic_docs without token
+        search_payload = b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_clinic_docs","arguments":{"query":"fees"}}}'
+        st_search = _http_post_status({}, payload=search_payload)
+        results.append(("11", "HTTP search_clinic_docs no token", "401 refused", st_search == 401, f"HTTP {st_search}"))
 
         # 3-6, 9-10
         results.extend(asyncio.run(_run_http_mcp_checks(token)))

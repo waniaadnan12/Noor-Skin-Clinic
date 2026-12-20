@@ -1,5 +1,6 @@
 """Local keyword-based RAG over Noor Skin Clinic markdown documents (no stdout, no external libs)."""
 
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -50,7 +51,13 @@ def _is_safe_docs_folder(folder_path: Path) -> bool:
 def load_chunks(folder: Optional[str | Path] = None) -> list[dict]:
     """Load markdown chunks split at '## ' headings from clinic_docs only."""
     if folder is None:
-        folder_path = DOCS_DIR
+        env_dir = os.environ.get("CLINIC_DOCS_DIR", "").strip()
+        if env_dir:
+            if ".." in env_dir or "clinic_docs_staff" in env_dir.lower():
+                return []
+            folder_path = Path(env_dir)
+        else:
+            folder_path = DOCS_DIR
     else:
         raw = str(folder)
         if ".." in raw or "clinic_docs_staff" in raw.lower():

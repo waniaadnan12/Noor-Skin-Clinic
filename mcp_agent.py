@@ -28,6 +28,22 @@ def is_read_only_tool(tool) -> bool:
     return bool(tool.annotations and tool.annotations.read_only_hint is True)
 
 
+def has_docs_tool(mcp_tools) -> bool:
+    """Return True if search_clinic_docs is present in the MCP tool list."""
+    return any(getattr(t, "name", None) == "search_clinic_docs" for t in (mcp_tools or []))
+
+
+def build_system_instruction(mcp_tools, now=None) -> str:
+    """Build system instruction, adding the RAG rule only when search_clinic_docs is available."""
+    return (
+        get_system_instruction(now or get_clinic_now(), include_docs_tool=has_docs_tool(mcp_tools))
+        + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
+        "so do not ask again in the chat. "
+        "If the patient declined, reply that nothing was done, and ask whether they want a different doctor or time. "
+        "Never say the appointment is \"ready to be booked\" after a decline."
+    )
+
+
 def build_gemini_tools(mcp_tools) -> list[types.Tool]:
     """Convert MCP tool definitions into a Gemini Tool with FunctionDeclarations."""
     declarations = []
@@ -78,13 +94,7 @@ async def run_chat() -> None:
             tool_map = {t.name: t for t in mcp_tools}
             gemini_tools = build_gemini_tools(mcp_tools)
 
-            system_instruction = (
-                get_system_instruction(get_clinic_now())
-                + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
-                "so do not ask again in the chat. "
-                "If the patient declined, reply that nothing was done, and ask whether they want a different doctor or time. "
-                "Never say the appointment is \"ready to be booked\" after a decline."
-            )
+            system_instruction = build_system_instruction(mcp_tools)
             config = types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 tools=gemini_tools,
@@ -153,6 +163,8 @@ async def run_chat() -> None:
                         tool_name = fc.name
                         tool_args = dict(fc.args) if fc.args else {}
                         print(f"[tool] {tool_name}({json.dumps(tool_args)})", flush=True)
+                        if tool_name == "search_clinic_docs":
+                            print(f"Searching our clinic information: {tool_args.get('query', '')}", flush=True)
 
                         confirmed = True
                         mcp_tool = tool_map.get(tool_name)

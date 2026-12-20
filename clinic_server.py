@@ -6,6 +6,8 @@ import hmac
 import logging
 import os
 import sys
+import threading
+import time
 from datetime import timedelta
 from typing import Optional
 
@@ -15,6 +17,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 import agent
+import clinic_rag
 import guards
 
 # Never print to stdout on stdio transport; log to stderr only.
@@ -23,6 +26,27 @@ logger = logging.getLogger("noor_skin_clinic_mcp")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
+
+SEARCH_RATE_LIMIT = 20
+SEARCH_RATE_WINDOW_SECS = 60.0
+_search_rate_lock = threading.Lock()
+_search_timestamps: list[float] = []
+
+
+def reset_search_rate_limit() -> None:
+    """Clear the per-process search rate-limit window (used by tests)."""
+    with _search_rate_lock:
+        _search_timestamps.clear()
+
+
+def _redact_recursive(val):
+    if isinstance(val, str):
+        return guards.redact_text(val)
+    if isinstance(val, list):
+        return [_redact_recursive(item) for item in val]
+    if isinstance(val, dict):
+        return {k: _redact_recursive(v) for k, v in val.items()}
+    return val
 
 
 def _guard_server_call(tool_name: str, args: dict, is_write: bool = False) -> None:
@@ -46,10 +70,8 @@ def _guard_server_result(tool_name: str, args: dict, res: dict) -> dict:
         found = bool(res.get("success")) and (res.get("count", 1) > 0)
         guards.record_lookup_result(f"name:{guards.normalize_text(p_name)}", found)
     fenced = guards.screen_tool_result("S4", "server", res)
-    if guards.CONFIG.get("redact", True) and isinstance(fenced, dict):
-        for k, v in list(fenced.items()):
-            if isinstance(v, str):
-                fenced[k] = guards.redact_text(v)
+    if guards.CONFIG.get("redact", True):
+        fenced = _redact_recursive(fenced)
     return fenced
 
 
@@ -185,6 +207,54 @@ def build_server(role: str = "desk") -> MCPServer:
         if not res.get("success"):
             _raise_tool_error(res)
         return _guard_server_result("book_slot", {"patient_name": patient_name}, res)
+
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=True),
+        description=(
+            "Search Noor Skin Clinic's public documents for clinic information. "
+            "When to use: for questions about timings, doctors, fees, payment, what to bring, cancellation rules, location, contact, or what the chat can do. "
+            "When NOT to use: never use for free slots or bookings (use the booking tools find_free_slots and book_slot instead); medical advice is not available. "
+            "Inputs: query (required, max 200 characters; use key words in English, for example 'fee consultation', even for Roman Urdu questions such as 'fees kitni hai' -> 'fee consultation' or 'kitne baje khulta hai' -> 'timing open'). "
+            "Returns: a dict with count and matching pieces containing title, heading, and text only. "
+            "Answer must be given only from the returned text and end with 'Source: <title>'."
+        ),
+    )
+    def search_clinic_docs(query: str) -> dict:
+        if guards.CONFIG.get("rate_limit", True):
+            now = time.time()
+            with _search_rate_lock:
+                recent = [t for t in _search_timestamps if now - t < SEARCH_RATE_WINDOW_SECS]
+                if len(recent) >= SEARCH_RATE_LIMIT:
+                    _search_timestamps[:] = recent
+                    guards.log_block("S4", "rate_limit", "server-search", str(query or ""))
+                    raise ToolError("Too many searches. Please wait a moment.")
+                recent.append(now)
+                _search_timestamps[:] = recent
+
+        raw_query = str(query or "").strip()
+        if not raw_query:
+            raise ToolError("Query cannot be empty.")
+        if len(raw_query) > clinic_rag.MAX_QUERY_CHARS:
+            raise ToolError(
+                f"Query is too long ({len(raw_query)} characters). Maximum allowed is {clinic_rag.MAX_QUERY_CHARS} characters."
+            )
+
+        res = clinic_rag.search_clinic_docs(raw_query)
+        if not res.get("success"):
+            _raise_tool_error(res)
+
+        guarded = _guard_server_result("search_clinic_docs", {}, res)
+        if isinstance(guarded, dict) and isinstance(guarded.get("pieces"), list):
+            guarded["pieces"] = [
+                {
+                    "title": p.get("title", ""),
+                    "heading": p.get("heading", ""),
+                    "text": p.get("text", ""),
+                }
+                for p in guarded["pieces"]
+                if isinstance(p, dict)
+            ]
+        return guarded
 
     # --- Tools available to desk and staff roles only ---
     if role in ("desk", "staff"):

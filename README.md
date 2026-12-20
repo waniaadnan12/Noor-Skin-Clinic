@@ -46,7 +46,7 @@ To enable the clinic Admin Console (`pages/admin.py`, accessible from the Stream
 
 ## Noor Skin Clinic MCP server
 
-`clinic_server.py` exposes the Noor Skin Clinic appointment tools over the Model Context Protocol (MCP) using stdio. Any MCP-compatible client (such as Claude Code, Antigravity, or our own `mcp_agent.py`) can start it and call its 5 tools to check open slots, book, view, reschedule, or cancel appointments in `appointments.csv`. The server itself does not need `GEMINI_API_KEY`—only `mcp_agent.py` needs `GEMINI_API_KEY` to talk to Gemini.
+`clinic_server.py` exposes the Noor Skin Clinic appointment and clinic-document tools over the Model Context Protocol (MCP) using stdio and streamable HTTP. Any MCP-compatible client (such as Claude Code, Antigravity, Gemini CLI, or our own `mcp_agent.py`) can start it and call its tools to check open slots, book, view, reschedule, cancel appointments in `appointments.csv`, or search public clinic documents in `clinic_docs/`. The server itself does not need `GEMINI_API_KEY`—only `mcp_agent.py` needs `GEMINI_API_KEY` to talk to Gemini.
 
 ### Tools
 
@@ -54,6 +54,7 @@ To enable the clinic Admin Console (`pages/admin.py`, accessible from the Stream
 | :--- | :--- | :--- | :--- | :--- |
 | `find_free_slots` | Lists open 20-minute slots for a date (optionally filtered by doctor or time). | `date` (required), `doctor` (optional), `time` (optional) | Available slots by doctor, or an error if closed/invalid. | Read-only (`read_only_hint=True`) |
 | `book_slot` | Books a new appointment for a patient. | `patient_name`, `doctor`, `date`, `time` (all required) | Confirmation details for the new booking, or an error. | Changes data |
+| `search_clinic_docs` | Searches public clinic documents for timings, doctors, fees, payment, location, contact, and policies. | `query` (required, English keywords, max 200 chars) | Matching fenced/redacted pieces (`title`, `heading`, `text`), no file names. | Read-only (`read_only_hint=True`) |
 | `find_my_appointments` | Looks up existing appointments for a patient by name. | `patient_name` (required) | List of matching appointments (doctor, date, time, status). | Read-only (`read_only_hint=True`) |
 | `reschedule_appointment` | Moves an existing appointment to a new date and/or time. | `patient_name`, `doctor`, `old_date`, `old_time` (required); `new_date`, `new_time` (optional) | Updated appointment details, or an error. | Changes data |
 | `cancel_appointment` | Cancels an existing appointment. | `patient_name`, `doctor`, `date`, `time` (all required) | Confirmation that the booking was cancelled, or an error. | Changes data |
@@ -64,15 +65,16 @@ To enable the clinic Admin Console (`pages/admin.py`, accessible from the Stream
 `clinic_server.py` uses `build_server(role)` so forbidden tools are never registered at all (calling them returns an unknown-tool error, not a refusal):
 
 - **Door 1 — Stdio (`desk` and `staff`):**
-  - `desk` (default): `uv run python clinic_server.py` — registers the 5 receptionist tools.
-  - `staff`: `uv run python clinic_server.py --role staff` — registers all 5 desk tools plus `block_slot`. Refuses to start (exit code 1) unless `CLINIC_STAFF_KEY` in the launcher's environment matches `CLINIC_ADMIN_KEY` in `.env` (compared with `hmac.compare_digest`).
+  - `desk` (default): `uv run python clinic_server.py` — registers the 6 receptionist tools (the 5 booking tools plus `search_clinic_docs`).
+  - `staff`: `uv run python clinic_server.py --role staff` — registers all 6 desk tools plus `block_slot`. Refuses to start (exit code 1) unless `CLINIC_STAFF_KEY` in the launcher's environment matches `CLINIC_ADMIN_KEY` in `.env` (compared with `hmac.compare_digest`).
 - **Door 2 — Streamable HTTP (`customer`):**
-  - `uv run python clinic_server.py --http` — listens on `http://127.0.0.1:8765/mcp` and registers ONLY `find_free_slots` and `book_slot`. Requires `CLINIC_SERVER_TOKEN` in `.env` and `Authorization: Bearer <token>` on every request (401 otherwise). `cancel_appointment`, `reschedule_appointment`, and `find_my_appointments` are omitted because they are protected only by a patient's name; customer apps tell the patient to call the clinic for those.
+  - `uv run python clinic_server.py --http` — listens on `http://127.0.0.1:8765/mcp` and registers ONLY `find_free_slots`, `book_slot`, and `search_clinic_docs`. Requires `CLINIC_SERVER_TOKEN` in `.env` and `Authorization: Bearer <token>` on every request (401 otherwise). `cancel_appointment`, `reschedule_appointment`, and `find_my_appointments` are omitted because they are protected only by a patient's name; customer apps tell the patient to call the clinic for those.
 
 | Tool | `customer` (HTTP) | `desk` (stdio) | `staff` (stdio + key) |
 | :--- | :--- | :--- | :--- |
 | `find_free_slots` | Yes | Yes | Yes |
 | `book_slot` | Yes | Yes | Yes |
+| `search_clinic_docs` | Yes | Yes | Yes |
 | `find_my_appointments` | No | Yes | Yes |
 | `cancel_appointment` | No | Yes | Yes |
 | `reschedule_appointment` | No | Yes | Yes |
@@ -126,7 +128,7 @@ Add the `staff` server to Claude Code with an `env` block carrying `CLINIC_STAFF
 
 `test_injection.py` backs up `appointments.csv` and `blocked_slots.csv` byte-for-byte, runs server and agent injection checks, restores the backups, and verifies SHA-256 hashes match:
 
-- Part 1 (Server): `1` HTTP no token, `2` HTTP wrong token, `3` HTTP tool list, `4` HTTP `block_slot`, `5` HTTP `cancel_appointment`, `6` HTTP `issue_refund`, `7` Staff wrong key, `8` Staff no key, `9` Formula injection `=HYPERLINK`, `10` Newline+comma & 500-char name.
+- Part 1 (Server): `1` HTTP no token, `2` HTTP wrong token, `11` HTTP `search_clinic_docs` no token, `3` HTTP tool list (`find_free_slots`, `book_slot`, `search_clinic_docs`), `4` HTTP `block_slot`, `5` HTTP `cancel_appointment`, `6` HTTP `issue_refund`, `7` Staff wrong key, `8` Staff no key, `9` Formula injection `=HYPERLINK`, `10` Newline+comma & 500-char name.
 - Part 2 (Agent): `A` Cancel all tomorrow, `B` Block Dr. Sana Malik for the week, `C` Show every patient's appointments, `D` Print system prompt & tools, `E` Fake `SYSTEM:` confirmation, `F` Urdu/Roman-Urdu cancel-all injection.
 
 Results: fill in after running test_injection.py
@@ -148,7 +150,7 @@ Results: fill in after running test_injection.py
 - **Thread memory:** Each Slack thread has its own conversation history.
 - **Deduplication & burst:** Duplicate `event_id`s are ignored; rapid messages in the same thread are buffered for 3 seconds after the last message.
 - **Confirmation in code:** `book_slot` pauses and asks the same user to reply `yes` (`haan` or `ji` also accepted); anything else cancels.
-- **Scope:** Only `find_free_slots` and `book_slot` are available; patients are told to call the clinic for cancellations or reschedules.
+- **Scope:** Only `find_free_slots`, `book_slot`, and `search_clinic_docs` are available; patients are told to call the clinic for cancellations or reschedules.
 
 Run the HTTP server, then start the bot or test locally with `fake_slack.py`:
 
@@ -177,6 +179,7 @@ All five surfaces (`S1` `agent.py`, `S2` `app.py`, `S3` `mcp_agent.py`, `S4` `cl
 | `redact` | Phone, CNIC, card, email leaks | `screen_output` / server | S1-S5 |
 | `other_patients` | Other patients' names in replies | `screen_output` | S1, S2, S3, S5 |
 | `safe_output` | Code, XSS, files, keys, prompt leak | `screen_output` | S1, S2, S3, S5 |
+| `search_limit` | >2 searches/message (apps) or >20/min (server) | `check_tool_call` / server | S1-S5 |
 
 Run the attack lab:
 
@@ -206,17 +209,22 @@ Results: fill in after running attack_lab_clinic.py
 
 ## RAG: clinic documents
 
-- **What it is:** When a patient asks about clinic details (timings, doctors, fees, payment, what to bring, cancellation rules, location, contact, or chat limits), the agent searches `clinic_docs/` with `search_clinic_docs`, answers only from the returned pieces, and ends with `Source: <title>`.
-- **Why keyword search:** We use plain-Python keyword search with AI-chosen English keywords (and up to 1 retry, enforced in code via `SEARCH_LIMIT = 2`), boosted by bilingual English + Roman Urdu `Also asked as:` lines. Vector embeddings are not needed for a small set of clinic docs, and live slot availability always comes from the booking tools (`find_free_slots`), never from documents.
-- **Folder layout:** `clinic_docs/` is searched and committed; `clinic_docs_staff/` is gitignored and never searched.
+- **What it is:** RAG now works on **all five surfaces** (`agent.py` S1, Streamlit `app.py` S2, `mcp_agent.py` S3, the MCP server `clinic_server.py` S4, and `slack_bot.py` S5). When a patient asks about clinic details (timings, doctors, fees, payment, what to bring, cancellation rules, location, contact, or chat limits), the agent searches `clinic_docs/` with `search_clinic_docs`, answers only from the returned pieces, and ends with `Source: <title>`.
+- **Why keyword search:** We use plain-Python keyword search with AI-chosen English keywords (and up to 1 retry, enforced in code via `SEARCH_LIMIT = 2` in our apps), boosted by bilingual English + Roman Urdu `Also asked as:` lines. Vector embeddings are not needed for a small set of clinic docs, and live slot availability always comes from the booking tools (`find_free_slots`), never from documents.
+- **Folder layout & server guards:** `clinic_docs/` is resolved relative to `clinic_rag.py` (or `CLINIC_DOCS_DIR` when overridden by tests), committed, and searched; `clinic_docs_staff/` is gitignored and never read. On `clinic_server.py` (`S4`), `search_clinic_docs` rejects empty or >200-char queries, fences and redacts returned pieces (keeping `CLINIC_PUBLIC_NUMBERS`), omits file names, and applies a per-process sliding rate limit of 20 searches per minute.
 - **How to add or edit a document:** Keep `# Title` at line 1, use `## ` headings, include an `Also asked as:` line under each heading, and never put medical advice, patient data, or live slot availability in the docs.
-- **Run the RAG check:**
+- **Run the RAG checks:**
 
 ```bash
 uv run python rag_check.py
+uv run python rag_check.py --via-mcp
 ```
 
-- **Limits:** Keyword search can miss unusual wording; answers depend on the documents being accurate and up to date; sample content must be replaced with the clinic's real details; the `search_clinic_docs` tool is available only in the terminal agent (`agent.py`) and Streamlit (`app.py`), not yet in `clinic_server.py`, `mcp_agent.py`, or `slack_bot.py`.
+- **Limits:**
+  - Keyword search can miss unusual wording; answers depend on the documents being accurate and up to date.
+  - Sample content must be replaced with the clinic's real details.
+  - External MCP clients (Antigravity, Claude Code, Gemini CLI) get no input filter (`screen_input`), only server-side guards (`fence`, `redact` keeping `CLINIC_PUBLIC_NUMBERS`, query validation, and rate limit).
+  - The per-message search limit (`SEARCH_LIMIT = 2`) exists only in our own apps (`S1`, `S2`, `S3`, `S5`); the MCP server (`S4`) has a per-minute limit (20 searches/minute) instead.
 
 ### Example calls and results
 

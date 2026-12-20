@@ -97,6 +97,29 @@ async def run_checks(state: dict, err_file) -> None:
             print(f"   is_error={r5.is_error}", flush=True)
             print(f"   content={r5.content[0].text if r5.content else ''}", flush=True)
 
+            # 6. search_clinic_docs for "fees kitni hai"
+            state["step"] = "6. search_clinic_docs ('fees kitni hai')"
+            r6 = await session.call_tool("search_clinic_docs", {"query": "fees kitni hai"})
+            print("\n6. search_clinic_docs ('fees kitni hai'):", flush=True)
+            print(f"   is_error={r6.is_error}", flush=True)
+            r6_text = r6.content[0].text if r6.content else ""
+            try:
+                r6_data = json.loads(r6_text)
+                pieces = r6_data.get("pieces") or []
+                for idx, p in enumerate(pieces, 1):
+                    print(
+                        f"   piece {idx}: title={p.get('title', '')!r}, heading={p.get('heading', '')!r}",
+                        flush=True,
+                    )
+                has_filename = any(
+                    ("file" in p) or (".md" in json.dumps(p).lower())
+                    for p in pieces
+                    if isinstance(p, dict)
+                )
+                print(f"   no_file_name_appears={not has_filename}", flush=True)
+            except Exception:
+                print(f"   content={r6_text}", flush=True)
+
 
 async def main() -> None:
     state = {"step": "starting"}

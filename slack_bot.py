@@ -82,6 +82,19 @@ async def _call_mcp_async(token: str, tool_name: Optional[str] = None, args: Opt
             return res.content[0].text if res.content else str(res)
 
 
+def _has_docs_tool(mcp_tools) -> bool:
+    """Return True if search_clinic_docs is present in the MCP tool list."""
+    return any(getattr(t, "name", None) == "search_clinic_docs" for t in (mcp_tools or []))
+
+
+def build_system_instruction(mcp_tools=None) -> str:
+    """Build Slack bot system instruction, adding the RAG rule only if search_clinic_docs is available."""
+    return (
+        agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=_has_docs_tool(mcp_tools))
+        + SLACK_EXTRA_INSTRUCTION
+    )
+
+
 def _mcp_tools_to_gemini(mcp_tools) -> list[types.Tool]:
     """Convert MCP tool schemas into Gemini FunctionDeclarations."""
     decls = []
@@ -115,7 +128,7 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
     client = _get_gemini_client(api_key)
     mcp_tools = asyncio.run(_call_mcp_async(mcp_token))
     gemini_tools = _mcp_tools_to_gemini(mcp_tools)
-    sys_inst = agent.get_system_instruction() + SLACK_EXTRA_INSTRUCTION
+    sys_inst = build_system_instruction(mcp_tools)
 
     with _state_lock:
         history = list(_thread_histories.get(thread_key, []))
@@ -159,6 +172,8 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
             fn_name = fc.name
             fn_args = dict(fc.args or {})
             print(f"[Tool Call -> {thread_key}]: {fn_name}({fn_args})")
+            if fn_name == "search_clinic_docs":
+                print(f"Searching our clinic information: {fn_args.get('query', '')}")
 
             if fn_name == "book_slot":
                 with _state_lock:
@@ -204,7 +219,7 @@ def _resume_after_confirmation(thread_key: str, tool_result_text: str, say: Call
     client = _get_gemini_client(env["GEMINI_API_KEY"])
     mcp_tools = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"]))
     gemini_tools = _mcp_tools_to_gemini(mcp_tools)
-    sys_inst = agent.get_system_instruction() + SLACK_EXTRA_INSTRUCTION
+    sys_inst = build_system_instruction(mcp_tools)
 
     with _state_lock:
         history = list(_thread_histories.get(thread_key, []))
