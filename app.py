@@ -44,6 +44,7 @@ os.environ["GEMINI_API_KEY"] = api_key
 
 # Import agent resources, instructions, tools, and helpers from agent.py
 import agent
+import memory
 from clinic_rag import search_clinic_docs
 from agent import (
     find_free_slots,
@@ -515,6 +516,9 @@ if "last_tool_choices" not in st.session_state:
     st.session_state.last_tool_choices = []
 if "session_id" not in st.session_state:
     st.session_state.session_id = generate_session_id()
+if "memory_purged" not in st.session_state:
+    memory.purge_expired()
+    st.session_state.memory_purged = True
 
 def chat_page():
     # Global trigger for prompt submission
@@ -813,7 +817,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -861,7 +866,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -933,7 +939,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -983,7 +990,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -1069,7 +1077,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -1127,7 +1136,8 @@ def chat_page():
                         )
 
                         try:
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, st.session_state.gemini_history, config)
+                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
                             if final_resp.candidates and final_resp.candidates[0].content:
                                 st.session_state.gemini_history.append(final_resp.candidates[0].content)
                             reply_text = clean_reply(final_resp.text or "")
@@ -1197,16 +1207,19 @@ def chat_page():
         st.session_state.messages.append({"role": "You", "content": prompt_to_process})
 
         _scr = guards.screen_input("S2", st.session_state.session_id, prompt_to_process)
+        if _scr.get("reset_history"):
+            st.session_state.gemini_history = []
         if not _scr["allowed"]:
             st.session_state.messages.append({"role": "Agent", "content": _scr["reply"], "tools": []})
             append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
             append_conversation_row(st.session_state.session_id, "agent", _scr["reply"], [])
             st.rerun()
 
-        # 2. Add user message to Gemini conversational history
+        # 2. Add user message to Gemini conversational history (redacted)
+        stored_prompt = guards.redact_text(prompt_to_process) if guards.CONFIG.get("memory_keep_small", True) else prompt_to_process
         st.session_state.gemini_history.append(types.Content(
             role="user",
-            parts=[types.Part.from_text(text=prompt_to_process)]
+            parts=[types.Part.from_text(text=stored_prompt)]
         ))
 
         # 3. Agent execution loop wrapped in live status display (UX Rule 2)
@@ -1244,7 +1257,7 @@ def chat_page():
                     response = call_gemini_with_retry(
                         client,
                         MODEL_NAME,
-                        st.session_state.gemini_history,
+                        memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}"),
                         config,
                         on_wait=_on_wait,
                     )
@@ -1338,7 +1351,7 @@ def chat_page():
                         summary_resp = call_gemini_with_retry(
                             client,
                             MODEL_NAME,
-                            st.session_state.gemini_history,
+                            memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}"),
                             config,
                             on_wait=_on_wait,
                         )
@@ -1362,7 +1375,7 @@ def chat_page():
                     if new_choices_collected:
                         st.session_state.last_tool_choices = new_choices_collected[:6]
                 else:
-                    append_conversation_row(st.session_state.session_id, "patient", prompt_to_process)
+                    append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
 
                 status.update(label="Done", state="complete", expanded=False)
             except Exception:

@@ -31,5 +31,8 @@ guard_state.json
 guard_report.txt
 urgent_followups.csv
 clinic_docs_staff/
+memory.db
+memory.db-wal
+memory.db-shm
 
 .agents/ 

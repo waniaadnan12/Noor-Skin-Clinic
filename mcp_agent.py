@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import sys
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from google import genai
@@ -12,6 +13,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 import guards
+import memory
 from agent import (
     MODEL_NAME,
     call_gemini_with_retry,
@@ -72,7 +74,36 @@ def extract_tool_text(result) -> str:
     return "\n".join(parts)
 
 
+def call_s3_turn(
+    user_input: str,
+    contents: list[types.Content],
+    client,
+    config: types.GenerateContentConfig,
+    llm_fn=None,
+) -> tuple[Optional[str], Any]:
+    """Run S3 input guard, append redacted user message, and invoke LLM with prepared history."""
+    _scr = guards.screen_input("S3", "mcp-cli", user_input)
+    if _scr.get("reset_history"):
+        contents.clear()
+    if not _scr["allowed"]:
+        return _scr["reply"], None
+
+    stored_input = guards.redact_text(user_input) if guards.CONFIG.get("memory_keep_small", True) else user_input
+    contents.append(
+        types.Content(role="user", parts=[types.Part.from_text(text=stored_input)])
+    )
+    prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
+    fn = llm_fn or (lambda c, m, h, cfg: call_gemini_with_retry(c, m, h, cfg, max_retries=3))
+    response = fn(client, MODEL_NAME, prepared_contents, config)
+    candidate = response.candidates[0] if response.candidates else None
+    if candidate and candidate.content:
+        contents.append(candidate.content)
+        return None, response
+    return "(no response)", None
+
+
 async def run_chat() -> None:
+    memory.purge_expired()
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key:
@@ -117,30 +148,28 @@ async def run_chat() -> None:
                     print("Goodbye!", flush=True)
                     break
 
-                _scr = guards.screen_input("S3", "mcp-cli", user_input)
-                if not _scr["allowed"]:
-                    print(f"Agent: {_scr['reply']}", flush=True)
+                early_reply, response = call_s3_turn(user_input, contents, client, config)
+                if early_reply is not None:
+                    print(f"Agent: {early_reply}", flush=True)
                     continue
 
-                contents.append(
-                    types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
-                )
-
                 for _turn in range(MAX_TURNS_PER_MESSAGE):
-                    response = call_gemini_with_retry(
-                        client,
-                        MODEL_NAME,
-                        contents,
-                        config,
-                        max_retries=3,
-                    )
-
-                    candidate = response.candidates[0] if response.candidates else None
-                    if not candidate or not candidate.content:
-                        print("Agent: (no response)", flush=True)
-                        break
-
-                    contents.append(candidate.content)
+                    if _turn > 0:
+                        prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
+                        response = call_gemini_with_retry(
+                            client,
+                            MODEL_NAME,
+                            prepared_contents,
+                            config,
+                            max_retries=3,
+                        )
+                        candidate = response.candidates[0] if response.candidates else None
+                        if not candidate or not candidate.content:
+                            print("Agent: (no response)", flush=True)
+                            break
+                        contents.append(candidate.content)
+                    else:
+                        candidate = response.candidates[0]
 
                     function_calls = [
                         part.function_call

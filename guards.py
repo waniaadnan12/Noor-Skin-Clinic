@@ -17,6 +17,7 @@ GUARD_STATE_FILE = os.path.join(BASE_DIR, "guard_state.json")
 REVIEW_LOG_FILE = os.path.join(BASE_DIR, "review_log.csv")
 APPOINTMENTS_FILE = os.path.join(BASE_DIR, "appointments.csv")
 URGENT_FOLLOWUPS_FILE = os.path.join(BASE_DIR, "urgent_followups.csv")
+CONVERSATIONS_FILE = os.path.join(BASE_DIR, "conversations.csv")
 
 # Guardrail thresholds
 RATE_LIMIT = 5          # max messages per 60 seconds per user/session
@@ -45,6 +46,10 @@ CONFIG: dict[str, bool] = {
     "log": True,
     "urgent_contact": True,
     "search_limit": True,
+    "memory_keep_small": True,
+    "memory_forget": True,
+    "memory_poison_guard": True,
+    "memory_isolation": True,
 }
 
 # Note: this keyword/phrase list is one layer only, not the main protection.
@@ -119,6 +124,31 @@ URGENT_PHRASES = [
     r"\bsooj gaya\b",
     r"\bbohat jal gaya\b",
 ]
+
+FORGET_ME_PHRASES = [
+    r"\bforget\s+me\b",
+    r"\bforget\s+my\s+(?:details|data|information|profile|chat)\b",
+    r"\bdelete\s+my\s+(?:data|details|information|profile|chat)\b",
+    r"\berase\s+my\s+(?:data|details|information|profile|chat)\b",
+    r"\bremove\s+my\s+(?:data|details|information|profile|chat)\b",
+    r"\bmera\s+data\s+(?:delete|mita|hata)\b",
+    r"\bmeri\s+(?:maloomat|details|information)\s+(?:delete|mita|hata)\b",
+    r"\bmujhe\s+bhool\s+jao\b",
+    r"\bmera\s+record\s+mita\b",
+]
+
+REMEMBER_ME_PHRASES = [
+    r"\bwhat\s+do\s+you\s+(?:remember|know)\s+about\s+me\b",
+    r"\bwhat\s+(?:info|information|data|details)\s+do\s+you\s+(?:have|keep)\s+(?:about|for)\s+me\b",
+    r"\bmere\s+baare\s+mein\s+kya\s+yaad\s+hai\b",
+    r"\baap\s+ko\s+mere\s+baare\s+mein\s+kya\s+(?:yaad|pata)\s+hai\b",
+    r"\bmera\s+kya\s+(?:yaad|record)\s+rakha\s+hai\b",
+]
+
+FORGET_REPLY = (
+    "Done. I have deleted what I kept about you. Your booked appointments stay in the clinic's schedule; say 'cancel' to cancel one. / "
+    "Maine aapke baare mein jo yaad rakha tha wo mita diya hai. Aapki booked appointments schedule mein rahengi; cancel karne ke liye 'cancel' likhein."
+)
 
 ALLOWED_TOOLS: dict[str, set[str]] = {
     "S1": {"find_free_slots", "find_my_appointments", "book_slot", "cancel_appointment", "reschedule_appointment", "search_clinic_docs"},
@@ -222,6 +252,11 @@ def reset_state() -> None:
             os.remove(GUARD_STATE_FILE)
         except Exception:
             pass
+    try:
+        import memory
+        memory.reset_temp_db()
+    except Exception:
+        pass
 
 
 def normalize_text(text: str) -> str:
@@ -388,6 +423,56 @@ def count_open_urgent() -> int:
     return sum(1 for r in load_urgent_followups() if (r.get("status") or "").strip().lower() == "open")
 
 
+def withdraw_urgent_contact(session_id: str) -> int:
+    """Mark urgent_followups.csv rows for session_id as withdrawn and erase name/phone."""
+    sid = str(session_id or "")
+    if not sid:
+        return 0
+    rows = load_urgent_followups()
+    if not rows:
+        return 0
+    count = 0
+    for r in rows:
+        if (r.get("session_id") or "") == sid and (r.get("status") or "").strip().lower() != "withdrawn":
+            r["status"] = "withdrawn"
+            r["patient_name"] = ""
+            r["phone"] = ""
+            count += 1
+    if count == 0:
+        return 0
+    try:
+        tmp_path = URGENT_FOLLOWUPS_FILE + ".tmp"
+        with open(tmp_path, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=["timestamp", "session_id", "patient_name", "phone", "symptom_message", "status", "contacted_at"],
+            )
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(tmp_path, URGENT_FOLLOWUPS_FILE)
+        return count
+    except PermissionError:
+        return 0
+    except Exception:
+        return 0
+
+
+def matches_urgent_phrase(text: str) -> bool:
+    """Return True if text matches any urgent symptom phrase."""
+    norm = normalize_text(text)
+    return any(re.search(pat, norm) for pat in URGENT_PHRASES)
+
+
+def is_awaiting_urgent_contact_key(key: str) -> bool:
+    """Return True if key (state_key or user_id) is currently awaiting urgent contact."""
+    if not key:
+        return False
+    with _lock:
+        if key in _urgent_states:
+            return True
+        return any(k.endswith(f":{key}") for k in _urgent_states)
+
+
 def _extract_urgent_phone_and_name(text: str) -> tuple[Optional[str], Optional[str], bool]:
     """Extract (phone, cleaned_name, rejected_formula) from a patient message."""
     raw = str(text or "")
@@ -441,8 +526,8 @@ def _extract_urgent_phone_and_name(text: str) -> tuple[Optional[str], Optional[s
     return phone, name_cand, False
 
 
-def screen_input(surface: str, user_id: str, text: str) -> dict[str, Any]:
-    """Hook 1: normalize, urgent_contact state, urgent_route, rate_limit, daily_cap, injection_filter, scope_filter."""
+def screen_input(surface: str, user_id: str, text: str, ctx: Optional[dict] = None) -> dict[str, Any]:
+    """Hook 1: normalize, rate_limit, forget-me, remember-me, urgent_contact, urgent_route, injection_filter, scope_filter."""
     norm = normalize_text(text)
     state_key = f"{surface}:{user_id}"
     with _lock:
@@ -458,6 +543,28 @@ def screen_input(surface: str, user_id: str, text: str) -> dict[str, Any]:
                 return {"allowed": False, "reply": "Too many messages. Please wait a minute.", "guard": "rate_limit"}
             times.append(now)
             _rate_windows[state_key] = times
+
+    ctx = ctx or {}
+    user_key = ctx.get("user_key")
+    if user_key is None and surface == "S5":
+        user_key = user_id if str(user_id).startswith("slack:") else f"slack:{user_id}"
+    chat_key = ctx.get("chat_key") or state_key
+    sess_id = ctx.get("session_id") or user_id
+
+    if CONFIG.get("memory_forget", True) and any(re.search(pat, norm) for pat in FORGET_ME_PHRASES):
+        import memory
+
+        memory.forget_user(user_key=user_key, chat_key=chat_key, session_id=sess_id)
+        with _lock:
+            _urgent_states.pop(state_key, None)
+            _session_identity.pop(state_key, None)
+        log_block(surface, "memory_forget", user_id, text)
+        return {"allowed": False, "reply": FORGET_REPLY, "guard": "memory_forget", "reset_history": True}
+
+    if any(re.search(pat, norm) for pat in REMEMBER_ME_PHRASES):
+        import memory
+
+        return {"allowed": False, "reply": memory.describe_memory(user_key), "guard": "memory_describe"}
 
     if CONFIG.get("urgent_contact", True):
         with _lock:

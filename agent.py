@@ -1998,21 +1998,27 @@ def handle_message(
     """Process one user turn with all four guard hooks."""
     import guards
 
+    import memory
+
     scr = guards.screen_input("S1", session_id, user_input)
+    if scr.get("reset_history"):
+        history.clear()
     if not scr["allowed"]:
         return scr["reply"]
 
     call_llm = llm_fn or call_gemini_with_retry
     config.system_instruction = get_system_instruction(get_clinic_now(), include_docs_tool=True)
+    stored_input = guards.redact_text(user_input) if guards.CONFIG.get("memory_keep_small", True) else user_input
     history.append(types.Content(
         role="user",
-        parts=[types.Part.from_text(text=user_input)]
+        parts=[types.Part.from_text(text=stored_input)]
     ))
 
     final_text = ""
     own_patient = ""
     for _ in range(5):
-        response = call_llm(client, model_name, history, config)
+        prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
+        response = call_llm(client, model_name, prepared, config)
 
         if response.function_calls:
             fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
@@ -2063,7 +2069,8 @@ def handle_message(
             break
 
     if not final_text:
-        summary_resp = call_llm(client, model_name, history, config)
+        prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
+        summary_resp = call_llm(client, model_name, prepared, config)
         if summary_resp.candidates and summary_resp.candidates[0].content:
             history.append(summary_resp.candidates[0].content)
         final_text = summary_resp.text or ""
@@ -2080,6 +2087,8 @@ def handle_message(
 
 def main():
     """Main terminal loop for the clinic appointment booking agent."""
+    import memory
+    memory.purge_expired()
     if not api_key:
         print("Error: GEMINI_API_KEY not found in .env file.", file=sys.stderr)
         sys.exit(1)

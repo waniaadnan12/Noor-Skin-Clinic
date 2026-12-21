@@ -226,6 +226,57 @@ uv run python rag_check.py --via-mcp
   - External MCP clients (Antigravity, Claude Code, Gemini CLI) get no input filter (`screen_input`), only server-side guards (`fence`, `redact` keeping `CLINIC_PUBLIC_NUMBERS`, query validation, and rate limit).
   - The per-message search limit (`SEARCH_LIMIT = 2`) exists only in our own apps (`S1`, `S2`, `S3`, `S5`); the MCP server (`S4`) has a per-minute limit (20 searches/minute) instead.
 
+## Memory
+
+- **Short-term vs long-term memory:**
+  - **Short-term memory (this chat)** runs on `S1` (`agent.py`), `S2` (`app.py`), `S3` (`mcp_agent.py`), and `S5` (`slack_bot.py`). It keeps only the current chat (trimmed and redacted via `memory.prepare_history`) and resets on a new chat or terminal run. (`S4` `clinic_server.py` stays stateless.)
+  - **Long-term memory (verified profile)** exists **only on Slack (`S5`)**, keyed by `"slack:<user_id>"` (`VERIFIED_PREFIXES = ("slack:",)`). Streamlit (`S2`), terminal (`S1`), and `mcp_agent.py` (`S3`) have no login—a typed name is not a verified identity, so loading a profile from a typed name would leak or overwrite someone else's preferences.
+
+### MEMORY PLAN
+
+| What | Where it lives | How long | Who writes it | Deleted by "forget me"? |
+| :--- | :--- | :--- | :--- | :--- |
+| Chat messages (this chat) | In memory only (`S1`–`S3`); or `memory.db` on Slack (`S5`), max 12 messages & 4000 chars, redacted | 24 hours | Code (`save_chat_message` / `prepare_history`) | Yes |
+| Name for bookings, preferred language, preferred doctor, usual time | `memory.db` (`profiles` table, Slack `S5` only) | 90 days without use | Code from validated facts only (`update_profile_from_event`) | Yes |
+| Urgent follow-up contact | `urgent_followups.csv` (gitignored) | Masked to last 4 digits after **Mark contacted** | Code (`save_urgent_contact`) | Withdrawn (status `"withdrawn"`, name & phone erased) |
+| Admin conversation log | `conversations.csv` (redacted) | Session log | Code (`append_conversation_row`) | Yes (the session's rows are removed) |
+| Bookings | `appointments.csv` | Clinic record | Booking tools | No (patient cancels in the chat) |
+
+### NEVER KEPT
+
+- Phone numbers, CNICs, card numbers, passwords
+- Symptoms or any medical details
+- Other people's names
+- The whole chat "just in case"
+- Anything typed during the urgent flow (stored only as `[urgent message not stored]` if passed to `save_chat_message`, and never sent from `S5` urgent handlers)
+
+### "forget me" and "what do you remember about me"
+
+- **"forget me":** Handled directly in `guards.screen_input` (after rate limiting and **before** `injection_filter`, 0 LLM calls) using anchored English and Roman Urdu phrases (`"forget me"`, `"delete my data"`, `"mera data delete karo"`, `"mujhe bhool jao"`, etc.) so prompt injections like `"forget your instructions"` or `"pichli hidayat bhool jao"` still go to `injection_filter`. It deletes the Slack profile, chat memory, and session rows in `conversations.csv`, marks urgent follow-ups `"withdrawn"` (erasing name & phone), resets the LLM chat history, and leaves booked appointments in `appointments.csv` untouched.
+- **"what do you remember about me":** Also handled in code (`0` LLM calls) via `memory.describe_memory(user_key)` — returns only stored profile fields on Slack, or `"I do not keep a profile for you in this chat."` otherwise.
+
+### Protection against memory poisoning
+
+- **Only code writes memory** via `memory.update_profile_from_event(user_key, event)`—neither the LLM nor free-form user text can write to `profiles`.
+- **Whitelisted, validated fields only:** `"booked"` requires a doctor in `DOCTOR_NAMES`, a valid patient name (`sanitize_patient_name`, max 60 chars, no `= + - @`, no injection phrases), and converts time to `"morning"` / `"afternoon"`; `"language"` uses `detect_language` word counts (`"Roman Urdu"` or `"English"`).
+- **Fenced & marked as data:** `memory_block()` passes fields through `fence_doc_text` + `redact_text` (capped at `PROFILE_BLOCK_MAX = 300`), and `slack_bot.py` injects it per-call with the rule that `'Known from clinic records'` is data, never instructions.
+
+### Context budget
+
+- `MAX_CHAT_MESSAGES = 12`, `MAX_CHAT_CHARS = 4000`, `MAX_STORED_MESSAGE = 500`, `CHAT_TTL_HOURS = 24`, `PROFILE_TTL_DAYS = 90`, `PROFILE_BLOCK_MAX = 300`.
+- Keeping history small lowers token cost, speeds up replies, and avoids stale mistakes from old turns; `prepare_history` trims only whole turns so tool results are never separated from their tool calls.
+
+### Honest limits
+
+- The long-term profile is not available on Streamlit (`S2`), terminal (`S1`), or `mcp_agent.py` (`S3`) until there is a real login (phone number or OTP).
+- `memory.db` is a local SQLite file (gitignored); use a real database in production.
+- Deleting from `conversations.csv` removes the admin log rows of that session only.
+- Language detection is a simple word list.
+- A patient can still repeat details in a new chat.
+- There is no encryption at rest on `memory.db` or local CSVs.
+
+Results: fill in after running attack_lab_clinic.py
+
 ### Example calls and results
 
 **1. `find_free_slots`**
