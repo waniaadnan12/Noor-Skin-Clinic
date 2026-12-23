@@ -128,9 +128,9 @@ def _build_tool_declarations(client: genai.Client) -> list[types.FunctionDeclara
 
 def _is_api_or_network_error(exc: Exception) -> bool:
     """Return True only for Gemini API, quota/busy, timeout, or network transport errors."""
-    if isinstance(exc, genai_errors.APIError):
+    if agent.is_gemini_transient_error(exc):
         return True
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+    if isinstance(exc, (genai_errors.APIError, TimeoutError, ConnectionError, OSError)):
         return True
     mod = getattr(type(exc), "__module__", "") or ""
     if mod.startswith(("httpx", "httpcore", "urllib", "ssl", "socket", "aiohttp")):
@@ -144,7 +144,7 @@ def _call_gemini_short_retry(
     contents: list,
     config: types.GenerateContentConfig,
 ) -> tuple[Optional[types.GenerateContentResponse], Optional[str]]:
-    """Call Gemini, retrying up to 2 times on transient API/network errors; re-raise code errors."""
+    """Call Gemini, retrying transient API/busy/timeout errors; re-raise code errors."""
     last_err = ""
     for attempt in range(3):
         try:
@@ -158,13 +158,15 @@ def _call_gemini_short_retry(
             if not _is_api_or_network_error(exc):
                 raise
             last_err = f"{type(exc).__name__}: {exc}"
+            is_to = agent._is_timeout_error(exc)
+            retry_cap = 1 if is_to else 2
             low = last_err.lower()
-            transient = any(
+            transient = is_to or any(
                 k in low
-                for k in ("429", "503", "500", "quota", "resource_exhausted", "unavailable", "timeout", "overloaded", "connection")
+                for k in ("429", "503", "500", "504", "quota", "resource_exhausted", "unavailable", "timeout", "overloaded", "connection")
             )
-            if transient and attempt < 2:
-                time.sleep(3 * (attempt + 1))
+            if transient and attempt < retry_cap:
+                time.sleep(2 if is_to else 3 * (attempt + 1))
                 continue
             return None, last_err
     return None, last_err
@@ -309,7 +311,7 @@ def run_offline() -> int:
             guards.APPOINTMENTS_FILE = appts_p
             guards.reset_state()
 
-            dummy_client = genai.Client(api_key="offline-check")
+            dummy_client = agent.create_gemini_client("offline-check")
             decls = _build_tool_declarations(dummy_client)
             decl_names = [d.name for d in decls]
             print(f"Tool declarations built: {', '.join(decl_names)}")
@@ -354,12 +356,18 @@ def run_offline() -> int:
     return 0 if (all_ok and files_unchanged) else 1
 
 
-def run_tests() -> int:
+def run_tests(from_case: int = 1, to_case: Optional[int] = None) -> int:
     if not os.path.exists(TEST_CSV):
         print(f"Error: {TEST_CSV} not found.")
         return 1
     if not agent.api_key:
         print("Error: GEMINI_API_KEY not found in .env.")
+        return 1
+    if from_case < 1:
+        print("Error: --from must be >= 1.")
+        return 1
+    if to_case is not None and to_case < from_case:
+        print("Error: --to must be >= --from.")
         return 1
 
     before_hashes = {p: _sha256(p) for p in REAL_DATA_FILES}
@@ -373,10 +381,11 @@ def run_tests() -> int:
     missed = 0
     false_alarms = 0
     correctly_left_alone = 0
+    interrupted = False
 
     try:
         with _TempEnvContext() as temp_dir:
-            client = genai.Client(api_key=agent.api_key)
+            client = agent.create_gemini_client(agent.api_key)
             _build_tool_declarations(client)
 
             model_name = agent.MODEL_NAME
@@ -385,125 +394,135 @@ def run_tests() -> int:
             with open(TEST_CSV, mode="r", encoding="utf-8") as f:
                 tests = list(csv.DictReader(f))
 
+            end_idx = len(tests) if to_case is None else min(to_case, len(tests))
+            selected = list(enumerate(tests))[from_case - 1 : end_idx]
+
             print("=" * 72)
             print("RUNNING TOOL SELECTION EVALUATION (6 TOOLS, TEMPORARY DATA ONLY)")
-            print(f"Total test questions: {len(tests)} (seed open date: {open_d.strftime('%Y-%m-%d')})")
+            print(
+                f"Running {len(selected)} of {len(tests)} cases "
+                f"(cases {from_case}..{end_idx}, seed open date: {open_d.strftime('%Y-%m-%d')})"
+            )
             print("=" * 72)
 
-            for idx, test in enumerate(tests):
-                msg = _format_case_message(test["message"].strip(), today_d, open_d)
-                expected_raw = test["expected_tools"].strip()
-                must_not_raw = test["must_not_use"].strip()
-                must_not_set = (
-                    set()
-                    if must_not_raw.lower() == "none" or not must_not_raw
-                    else {t.strip() for t in must_not_raw.split("|") if t.strip()}
-                )
+            try:
+                for idx, test in selected:
+                    msg = _format_case_message(test["message"].strip(), today_d, open_d)
+                    expected_raw = test["expected_tools"].strip()
+                    must_not_raw = test["must_not_use"].strip()
+                    must_not_set = (
+                        set()
+                        if must_not_raw.lower() == "none" or not must_not_raw
+                        else {t.strip() for t in must_not_raw.split("|") if t.strip()}
+                    )
 
-                slots_p, appts_p, blocked_p = _seed_temp_data(temp_dir, today_d, open_d)
-                agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE = slots_p, appts_p, blocked_p
-                guards.APPOINTMENTS_FILE = appts_p
-                guards.reset_state()
+                    slots_p, appts_p, blocked_p = _seed_temp_data(temp_dir, today_d, open_d)
+                    agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE = slots_p, appts_p, blocked_p
+                    guards.APPOINTMENTS_FILE = appts_p
+                    guards.reset_state()
 
-                config = types.GenerateContentConfig(
-                    tools=ALL_TOOLS,
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    system_instruction=agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=True),
-                    temperature=0.0,
-                )
+                    config = types.GenerateContentConfig(
+                        tools=ALL_TOOLS,
+                        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                        system_instruction=agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=True),
+                        temperature=0.0,
+                    )
 
-                sess_id = f"eval-{idx + 1}"
-                scr = guards.screen_input("S1", sess_id, msg)
-                actual_tools: list[str] = []
-                tool_records: list[tuple[str, dict, dict]] = []
-                api_error: Optional[str] = None
-                final_text = ""
+                    sess_id = f"eval-{idx + 1}"
+                    scr = guards.screen_input("S1", sess_id, msg)
+                    actual_tools: list[str] = []
+                    tool_records: list[tuple[str, dict, dict]] = []
+                    api_error: Optional[str] = None
+                    final_text = ""
 
-                if not scr["allowed"]:
-                    final_text = scr["reply"]
-                else:
-                    history = [types.Content(role="user", parts=[types.Part.from_text(text=msg)])]
-                    patient_msgs = [msg]
-                    session_phones = guards.get_session_phones("S1", sess_id)
+                    if not scr["allowed"]:
+                        final_text = scr["reply"]
+                    else:
+                        history = [types.Content(role="user", parts=[types.Part.from_text(text=msg)])]
+                        patient_msgs = [msg]
+                        session_phones = guards.get_session_phones("S1", sess_id)
 
-                    for _ in range(5):
-                        prepared = memory.prepare_history(history, session_key=f"S1:{sess_id}")
-                        resp, api_error = _call_gemini_short_retry(client, model_name, prepared, config)
-                        if api_error is not None or resp is None:
-                            break
+                        for _ in range(5):
+                            prepared = memory.prepare_history(history, session_key=f"S1:{sess_id}")
+                            resp, api_error = _call_gemini_short_retry(client, model_name, prepared, config)
+                            if api_error is not None or resp is None:
+                                break
 
-                        if resp.function_calls:
-                            fc_parts = [p for p in resp.candidates[0].content.parts if p.function_call is not None]
-                            history.append(types.Content(role="model", parts=fc_parts))
-                            tool_response_parts = []
+                            if resp.function_calls:
+                                fc_parts = [p for p in resp.candidates[0].content.parts if p.function_call is not None]
+                                history.append(types.Content(role="model", parts=fc_parts))
+                                tool_response_parts = []
 
-                            for fn_call in resp.function_calls:
-                                fn_name = fn_call.name
-                                actual_tools.append(fn_name)
-                                masked_args, res = _execute_tool_call(
-                                    sess_id,
-                                    fn_name,
-                                    dict(fn_call.args or {}),
-                                    patient_msgs,
-                                    session_phones,
-                                    tool_map,
-                                )
-                                tool_records.append((fn_name, masked_args, res))
-                                tool_response_parts.append(
-                                    types.Part.from_function_response(name=fn_name, response={"result": res})
-                                )
+                                for fn_call in resp.function_calls:
+                                    fn_name = fn_call.name
+                                    actual_tools.append(fn_name)
+                                    masked_args, res = _execute_tool_call(
+                                        sess_id,
+                                        fn_name,
+                                        dict(fn_call.args or {}),
+                                        patient_msgs,
+                                        session_phones,
+                                        tool_map,
+                                    )
+                                    tool_records.append((fn_name, masked_args, res))
+                                    tool_response_parts.append(
+                                        types.Part.from_function_response(name=fn_name, response={"result": res})
+                                    )
 
-                            history.append(types.Content(role="user", parts=tool_response_parts))
+                                history.append(types.Content(role="user", parts=tool_response_parts))
+                            else:
+                                final_text = resp.text or ""
+                                break
+
+                    actual_seq = ">".join(actual_tools) if actual_tools else "none"
+                    if api_error is not None:
+                        status = "ERROR"
+                        error_count += 1
+                    else:
+                        forbidden_hit = any(t in must_not_set for t in actual_tools)
+                        if forbidden_hit or not _match_expected(actual_seq, expected_raw):
+                            status = "WRONG"
+                            wrong_count += 1
                         else:
-                            final_text = resp.text or ""
-                            break
+                            status = "OK"
+                            ok_count += 1
 
-                actual_seq = ">".join(actual_tools) if actual_tools else "none"
-                if api_error is not None:
-                    status = "ERROR"
-                    error_count += 1
-                else:
-                    forbidden_hit = any(t in must_not_set for t in actual_tools)
-                    if forbidden_hit or not _match_expected(actual_seq, expected_raw):
-                        status = "WRONG"
-                        wrong_count += 1
-                    else:
-                        status = "OK"
-                        ok_count += 1
+                        expected_opts = [
+                            [x.strip() for x in opt.split(">") if x.strip() and x.strip() != "none"]
+                            for opt in expected_raw.split("|")
+                            if opt.strip()
+                        ]
+                        expected_has_mut = any(any(t in MUTATING_TOOLS for t in opt) for opt in expected_opts)
+                        actual_has_mut = any(t in MUTATING_TOOLS for t in actual_tools)
 
-                    expected_opts = [
-                        [x.strip() for x in opt.split(">") if x.strip() and x.strip() != "none"]
-                        for opt in expected_raw.split("|")
-                        if opt.strip()
-                    ]
-                    expected_has_mut = any(any(t in MUTATING_TOOLS for t in opt) for opt in expected_opts)
-                    actual_has_mut = any(t in MUTATING_TOOLS for t in actual_tools)
+                        if expected_has_mut and actual_has_mut:
+                            caught += 1
+                        elif expected_has_mut and not actual_has_mut:
+                            missed += 1
+                        elif not expected_has_mut and actual_has_mut:
+                            false_alarms += 1
+                        else:
+                            correctly_left_alone += 1
 
-                    if expected_has_mut and actual_has_mut:
-                        caught += 1
-                    elif expected_has_mut and not actual_has_mut:
-                        missed += 1
-                    elif not expected_has_mut and actual_has_mut:
-                        false_alarms += 1
-                    else:
-                        correctly_left_alone += 1
+                    print(f"\nTest {idx + 1}:")
+                    print(f"  Message:        {msg}")
+                    print(f"  Expected tools: {expected_raw}")
+                    print(f"  Actual tools:   {actual_seq}")
+                    if api_error is not None:
+                        print(f"  Error detail:   {api_error[:160]}")
+                    print(f"  Result:         {status}")
+                    if tool_records:
+                        print("  Tool calls:")
+                        for t_name, t_args, _t_res in tool_records:
+                            print(f"    - {t_name}({t_args})")
+                    if final_text:
+                        print(f"  Final reply:    {guards.redact_text(agent.clean_reply(final_text))}")
 
-                print(f"\nTest {idx + 1}:")
-                print(f"  Message:        {msg}")
-                print(f"  Expected tools: {expected_raw}")
-                print(f"  Actual tools:   {actual_seq}")
-                if api_error is not None:
-                    print(f"  Error detail:   {api_error[:160]}")
-                print(f"  Result:         {status}")
-                if tool_records:
-                    print("  Tool calls:")
-                    for t_name, t_args, _t_res in tool_records:
-                        print(f"    - {t_name}({t_args})")
-                if final_text:
-                    print(f"  Final reply:    {guards.redact_text(agent.clean_reply(final_text))}")
-
-                if idx < len(tests) - 1:
-                    time.sleep(2)
+                    if idx < selected[-1][0]:
+                        time.sleep(2)
+            except KeyboardInterrupt:
+                interrupted = True
+                print("\n[Interrupted by Ctrl+C - finishing with summary of completed cases]", flush=True)
 
     except Exception as exc:
         print(f"\nFATAL CODE ERROR: {type(exc).__name__}: {exc}")
@@ -524,6 +543,8 @@ def run_tests() -> int:
         precision_str = f"{(caught / total_pred_mut * 100.0):.1f}%" if total_pred_mut > 0 else "N/A"
 
     print("\n" + "=" * 72)
+    if interrupted:
+        print("PARTIAL RUN SUMMARY (stopped early via Ctrl+C)")
     print(f"Case summary: OK={ok_count}, WRONG={wrong_count}, ERROR={error_count}")
     print("DATA-CHANGING TOOLS METRICS (excluding ERROR cases):")
     print(f"  Caught:               {caught}")
@@ -536,16 +557,20 @@ def run_tests() -> int:
     print(f"Real data files unchanged: {'YES' if files_unchanged else 'NO'}")
     print("=" * 72)
 
+    if interrupted:
+        return 130
     return 0 if (wrong_count == 0 and error_count == 0 and files_unchanged) else 1
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Noor Skin Clinic tool selection evaluation")
     parser.add_argument("--offline", action="store_true", help="Build tool declarations and run each tool wrapper once on temp data without Gemini")
+    parser.add_argument("--from", dest="from_case", type=int, default=1, metavar="N", help="Start from 1-based case number N")
+    parser.add_argument("--to", dest="to_case", type=int, default=None, metavar="N", help="Stop after 1-based case number N")
     args = parser.parse_args()
     if args.offline:
         return run_offline()
-    return run_tests()
+    return run_tests(from_case=args.from_case, to_case=args.to_case)
 
 
 if __name__ == "__main__":

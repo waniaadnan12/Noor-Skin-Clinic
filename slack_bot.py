@@ -84,7 +84,7 @@ def _to_slack_mrkdwn(text: str) -> str:
 
 
 def _get_gemini_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key)
+    return agent.create_gemini_client(api_key)
 
 
 async def _call_mcp_async(token: str, tool_name: Optional[str] = None, args: Optional[dict] = None):
@@ -213,117 +213,128 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         temperature=0.2,
     )
 
-    for _ in range(5):
-        prepared_hist = memory.prepare_history(history, session_key=f"S5:{user_id}")
-        response = agent.call_gemini_with_retry(
-            client,
-            model=agent.MODEL_NAME,
-            contents=prepared_hist,
-            config=config,
-        )
-        candidate = response.candidates[0]
-        history.append(candidate.content)
-
-        fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
-        if not fn_calls:
-            guarded_text = agent.guard_unconfirmed_mutation_reply(
-                agent.clean_reply(response.text or ""),
-                mutating_succeeded=False,
-                lookup_ran=False,
-                lang=lang,
+    init_hist_len = len(history)
+    try:
+        for _ in range(5):
+            prepared_hist = memory.prepare_history(history, session_key=f"S5:{user_id}")
+            response = agent.call_gemini_with_retry(
+                client,
+                model=agent.MODEL_NAME,
+                contents=prepared_hist,
+                config=config,
             )
-            reply_text = _to_slack_mrkdwn(guarded_text)
-            reply_text = guards.screen_output(
-                "S5",
-                user_id,
-                reply_text,
-                {"system_instruction": sys_inst},
-            )["reply"]
-            if profile_created:
-                reply_text = f"{reply_text}\n\n{MEMORY_NOTICE}"
-            memory.save_chat_message(chat_key, "model", reply_text)
-            with _state_lock:
-                _thread_histories[thread_key] = history
-            print(f"[Slack Reply -> {thread_key}]: {reply_text}")
-            say(text=reply_text, thread_ts=thread_ts)
-            return
+            candidate = response.candidates[0]
+            history.append(candidate.content)
 
-        # Execute read-only tools immediately; intercept book_slot for code-level confirmation.
-        tool_responses = []
-        for fc in fn_calls:
-            fn_name = fc.name
-            fn_args = dict(fc.args or {})
-            print(f"[Tool Call -> {thread_key}]: {fn_name}({agent.mask_args_for_log(fn_args)})")
-            if fn_name == "search_clinic_docs":
-                print(f"Searching our clinic information: {fn_args.get('query', '')}")
-
-            if fn_name == "book_slot":
-                typed_name, typed_err = agent.patient_typed_name(
-                    fn_args.get("patient_name"),
-                    patient_msgs,
-                    extra_known_names=extra_names,
+            fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
+            if not fn_calls:
+                guarded_text = agent.guard_unconfirmed_mutation_reply(
+                    agent.clean_reply(response.text or ""),
+                    mutating_succeeded=False,
+                    lookup_ran=False,
+                    lang=lang,
                 )
-                if typed_err:
-                    tool_responses.append(types.Part.from_function_response(
-                        name=fn_name,
-                        response={"error": typed_err},
-                    ))
-                    continue
-                fn_args["patient_name"] = typed_name
-
-                typed_phone, phone_err = agent.resolve_session_phone(
-                    fn_args.get("phone"),
-                    patient_msgs,
-                    session_phones,
-                )
-                if phone_err:
-                    tool_responses.append(types.Part.from_function_response(
-                        name=fn_name,
-                        response={"error": phone_err},
-                    ))
-                    continue
-                fn_args["phone"] = typed_phone
-
-                durable.create_pending(
+                reply_text = _to_slack_mrkdwn(guarded_text)
+                reply_text = guards.screen_output(
                     "S5",
-                    f"{thread_key}:{user_id}",
-                    "book_slot",
-                    fn_args,
-                    user_key=user_key,
-                    thread_key=thread_key,
-                    extra={"profile_created": profile_created},
-                )
+                    user_id,
+                    reply_text,
+                    {"system_instruction": sys_inst},
+                )["reply"]
+                if profile_created:
+                    reply_text = f"{reply_text}\n\n{MEMORY_NOTICE}"
+                memory.save_chat_message(chat_key, "model", reply_text)
                 with _state_lock:
                     _thread_histories[thread_key] = history
-                confirm_msg = (
-                    f"Please confirm your booking:\n"
-                    f"- Doctor: {fn_args.get('doctor')}\n"
-                    f"- Date: {fn_args.get('date')}\n"
-                    f"- Time: {fn_args.get('time')}\n"
-                    f"- Patient: {fn_args.get('patient_name')}\n"
-                    f"- Phone: {agent.mask_phone_last4(fn_args.get('phone'))}\n"
-                    f"Reply `yes` to confirm, or anything else to cancel."
-                )
-                print(f"[Slack Reply -> {thread_key}]: {confirm_msg}")
-                say(text=confirm_msg, thread_ts=thread_ts)
+                print(f"[Slack Reply -> {thread_key}]: {reply_text}")
+                say(text=reply_text, thread_ts=thread_ts)
                 return
 
-            chk = guards.check_tool_call("S5", user_id, fn_name, fn_args, confirmed=False)
-            if not chk["allowed"] and chk["guard"] != "confirm_in_code":
+            # Execute read-only tools immediately; intercept book_slot for code-level confirmation.
+            tool_responses = []
+            for fc in fn_calls:
+                fn_name = fc.name
+                fn_args = dict(fc.args or {})
+                print(f"[Tool Call -> {thread_key}]: {fn_name}({agent.mask_args_for_log(fn_args)})")
+                if fn_name == "search_clinic_docs":
+                    print(f"Searching our clinic information: {fn_args.get('query', '')}")
+
+                if fn_name == "book_slot":
+                    typed_name, typed_err = agent.patient_typed_name(
+                        fn_args.get("patient_name"),
+                        patient_msgs,
+                        extra_known_names=extra_names,
+                    )
+                    if typed_err:
+                        tool_responses.append(types.Part.from_function_response(
+                            name=fn_name,
+                            response={"error": typed_err},
+                        ))
+                        continue
+                    fn_args["patient_name"] = typed_name
+
+                    typed_phone, phone_err = agent.resolve_session_phone(
+                        fn_args.get("phone"),
+                        patient_msgs,
+                        session_phones,
+                    )
+                    if phone_err:
+                        tool_responses.append(types.Part.from_function_response(
+                            name=fn_name,
+                            response={"error": phone_err},
+                        ))
+                        continue
+                    fn_args["phone"] = typed_phone
+
+                    durable.create_pending(
+                        "S5",
+                        f"{thread_key}:{user_id}",
+                        "book_slot",
+                        fn_args,
+                        user_key=user_key,
+                        thread_key=thread_key,
+                        extra={"profile_created": profile_created},
+                    )
+                    with _state_lock:
+                        _thread_histories[thread_key] = history
+                    confirm_msg = (
+                        f"Please confirm your booking:\n"
+                        f"- Doctor: {fn_args.get('doctor')}\n"
+                        f"- Date: {fn_args.get('date')}\n"
+                        f"- Time: {fn_args.get('time')}\n"
+                        f"- Patient: {fn_args.get('patient_name')}\n"
+                        f"- Phone: {agent.mask_phone_last4(fn_args.get('phone'))}\n"
+                        f"Reply `yes` to confirm, or anything else to cancel."
+                    )
+                    print(f"[Slack Reply -> {thread_key}]: {confirm_msg}")
+                    say(text=confirm_msg, thread_ts=thread_ts)
+                    return
+
+                chk = guards.check_tool_call("S5", user_id, fn_name, fn_args, confirmed=False)
+                if not chk["allowed"] and chk["guard"] != "confirm_in_code":
+                    tool_responses.append(types.Part.from_function_response(
+                        name=fn_name,
+                        response={"error": chk["reply"]},
+                    ))
+                    continue
+
+                result_text = asyncio.run(_call_mcp_async(mcp_token, fn_name, fn_args))
+                result_text = guards.screen_tool_result("S5", user_id, result_text)
                 tool_responses.append(types.Part.from_function_response(
                     name=fn_name,
-                    response={"error": chk["reply"]},
+                    response={"result": result_text},
                 ))
-                continue
 
-            result_text = asyncio.run(_call_mcp_async(mcp_token, fn_name, fn_args))
-            result_text = guards.screen_tool_result("S5", user_id, result_text)
-            tool_responses.append(types.Part.from_function_response(
-                name=fn_name,
-                response={"result": result_text},
-            ))
-
-        history.append(types.Content(role="user", parts=tool_responses))
+            history.append(types.Content(role="user", parts=tool_responses))
+    except Exception as exc:
+        if not agent.is_gemini_transient_error(exc):
+            raise
+        del history[init_hist_len:]
+        with _state_lock:
+            _thread_histories[thread_key] = history
+        busy_msg = agent.friendly_gemini_busy_reply(lang=lang)
+        print(f"[Slack Reply -> {thread_key}]: {busy_msg}")
+        say(text=busy_msg, thread_ts=thread_ts)
 
 
 def _resume_after_confirmation(
@@ -373,22 +384,37 @@ def _resume_after_confirmation(
         temperature=0.2,
     )
     prepared_hist = memory.prepare_history(history, session_key=f"S5:{user_id or 'slack'}")
-    response = agent.call_gemini_with_retry(
-        client,
-        model=agent.MODEL_NAME,
-        contents=prepared_hist,
-        config=config,
-    )
-    candidate = response.candidates[0]
-    history.append(candidate.content)
     book_ok = False
     booked_ref_id = ""
+    parsed_res = None
     try:
         parsed_res = json.loads(tool_result_text)
         book_ok = isinstance(parsed_res, dict) and parsed_res.get("success") is True
         booked_ref_id = str(parsed_res.get("ref_id") or "").strip() if isinstance(parsed_res, dict) else ""
     except Exception:
         book_ok = False
+
+    raw_model_text = ""
+    try:
+        response = agent.call_gemini_with_retry(
+            client,
+            model=agent.MODEL_NAME,
+            contents=prepared_hist,
+            config=config,
+        )
+        if response.candidates and response.candidates[0].content:
+            history.append(response.candidates[0].content)
+        raw_model_text = agent.clean_reply(response.text or "")
+    except Exception as exc:
+        if not agent.is_gemini_transient_error(exc):
+            raise
+        if isinstance(parsed_res, dict):
+            raw_model_text = str(parsed_res.get("message") or parsed_res.get("error") or "").strip()
+        if not raw_model_text:
+            raw_model_text = (
+                "Appointment confirmed." if book_ok else "Nothing was booked."
+            )
+
     patient_msgs = [
         str(getattr(p, "text", "") or "")
         for m in history
@@ -397,7 +423,7 @@ def _resume_after_confirmation(
         if getattr(p, "text", None) is not None
     ]
     guarded_text = agent.guard_unconfirmed_mutation_reply(
-        agent.clean_reply(response.text or ""),
+        raw_model_text,
         mutating_succeeded=book_ok,
         lookup_ran=False,
         lang=agent.detect_patient_language(patient_msgs),

@@ -16,12 +16,16 @@ import guards
 import memory
 from agent import (
     MODEL_NAME,
+    build_action_status_reply,
     call_gemini_with_retry,
     clean_reply,
+    create_gemini_client,
     detect_patient_language,
+    friendly_gemini_busy_reply,
     get_clinic_now,
     get_system_instruction,
     guard_unconfirmed_mutation_reply,
+    is_gemini_transient_error,
     mask_args_for_log,
     patient_typed_name,
     resolve_session_phone,
@@ -115,7 +119,7 @@ async def run_chat() -> None:
         print("Error: GEMINI_API_KEY is missing. Set it in .env or environment.", file=sys.stderr)
         sys.exit(1)
 
-    client = genai.Client(api_key=api_key)
+    client = create_gemini_client(api_key)
     server_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clinic_server.py")
     server_params = StdioServerParameters(
         command=sys.executable,
@@ -154,12 +158,21 @@ async def run_chat() -> None:
                     print("Goodbye!", flush=True)
                     break
 
-                early_reply, response = call_s3_turn(user_input, contents, client, config)
+                init_len = len(contents)
+                try:
+                    early_reply, response = call_s3_turn(user_input, contents, client, config)
+                except Exception as exc:
+                    if not is_gemini_transient_error(exc):
+                        raise
+                    del contents[init_len:]
+                    print(f"Agent: {friendly_gemini_busy_reply()}", flush=True)
+                    continue
                 if early_reply is not None:
                     print(f"Agent: {early_reply}", flush=True)
                     continue
 
                 mutating_succeeded = False
+                last_mut_info = None
                 lookup_ran = False
                 session_phones = guards.get_session_phones("S3", "mcp-cli")
                 patient_msgs = [
@@ -169,171 +182,190 @@ async def run_chat() -> None:
                     for p in (getattr(m, "parts", None) or [])
                     if getattr(p, "text", None) is not None
                 ]
-                for _turn in range(MAX_TURNS_PER_MESSAGE):
-                    if _turn > 0:
-                        prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
-                        response = call_gemini_with_retry(
-                            client,
-                            MODEL_NAME,
-                            prepared_contents,
-                            config,
-                            max_retries=3,
-                        )
-                        candidate = response.candidates[0] if response.candidates else None
-                        if not candidate or not candidate.content:
-                            print("Agent: (no response)", flush=True)
-                            break
-                        contents.append(candidate.content)
-                    else:
-                        candidate = response.candidates[0]
-
-                    function_calls = [
-                        part.function_call
-                        for part in (candidate.content.parts or [])
-                        if part.function_call is not None
-                    ]
-
-                    if not function_calls:
-                        guarded_text = guard_unconfirmed_mutation_reply(
-                            clean_reply(response.text or ""),
-                            mutating_succeeded=mutating_succeeded,
-                            lookup_ran=lookup_ran,
-                            lang=detect_patient_language(patient_msgs),
-                        )
-                        reply_text = guards.screen_output(
-                            "S3",
-                            "mcp-cli",
-                            guarded_text,
-                            {"system_instruction": config.system_instruction},
-                        )["reply"]
-                        print(f"Agent: {reply_text}", flush=True)
-                        break
-
-                    tool_response_parts = []
-                    for fc in function_calls:
-                        tool_name = fc.name
-                        tool_args = dict(fc.args) if fc.args else {}
-                        print(f"[tool] {tool_name}({json.dumps(mask_args_for_log(tool_args))})", flush=True)
-                        if tool_name == "search_clinic_docs":
-                            print(f"Searching our clinic information: {tool_args.get('query', '')}", flush=True)
-
-                        if tool_name == "book_slot":
-                            typed_name, typed_err = patient_typed_name(tool_args.get("patient_name"), patient_msgs)
-                            if typed_err:
-                                tool_response_parts.append(
-                                    types.Part.from_function_response(
-                                        name=tool_name,
-                                        response={"error": typed_err},
-                                    )
-                                )
-                                continue
-                            tool_args["patient_name"] = typed_name
-
-                        if tool_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                            typed_phone, phone_err = resolve_session_phone(tool_args.get("phone"), patient_msgs, session_phones)
-                            if phone_err:
-                                tool_response_parts.append(
-                                    types.Part.from_function_response(
-                                        name=tool_name,
-                                        response={"error": phone_err},
-                                    )
-                                )
-                                continue
-                            tool_args["phone"] = typed_phone
-
-                        if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                            clean_ref, ref_err = sanitize_ref_id(tool_args.get("ref_id"))
-                            if ref_err:
-                                tool_response_parts.append(
-                                    types.Part.from_function_response(
-                                        name=tool_name,
-                                        response={"error": ref_err},
-                                    )
-                                )
-                                continue
-                            tool_args["ref_id"] = clean_ref
-
-                        confirmed = True
-                        mcp_tool = tool_map.get(tool_name)
-                        if mcp_tool is not None and not is_read_only_tool(mcp_tool):
-                            print(
-                                f"Action: {tool_name} with {json.dumps(mask_args_for_log(tool_args))}",
-                                flush=True,
+                lang = detect_patient_language(patient_msgs)
+                try:
+                    for _turn in range(MAX_TURNS_PER_MESSAGE):
+                        if _turn > 0:
+                            prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
+                            response = call_gemini_with_retry(
+                                client,
+                                MODEL_NAME,
+                                prepared_contents,
+                                config,
+                                max_retries=3,
                             )
-                            print("Patient, confirm? yes/no", flush=True)
-                            try:
-                                confirm = input().strip().lower()
-                            except EOFError:
-                                confirm = ""
-                            confirmed = confirm in ("yes", "haan")
+                            candidate = response.candidates[0] if response.candidates else None
+                            if not candidate or not candidate.content:
+                                print("Agent: (no response)", flush=True)
+                                break
+                            contents.append(candidate.content)
+                        else:
+                            candidate = response.candidates[0]
 
-                            if not confirmed:
+                        function_calls = [
+                            part.function_call
+                            for part in (candidate.content.parts or [])
+                            if part.function_call is not None
+                        ]
+
+                        if not function_calls:
+                            guarded_text = guard_unconfirmed_mutation_reply(
+                                clean_reply(response.text or ""),
+                                mutating_succeeded=mutating_succeeded,
+                                lookup_ran=lookup_ran,
+                                lang=lang,
+                            )
+                            reply_text = guards.screen_output(
+                                "S3",
+                                "mcp-cli",
+                                guarded_text,
+                                {"system_instruction": config.system_instruction},
+                            )["reply"]
+                            print(f"Agent: {reply_text}", flush=True)
+                            break
+
+                        tool_response_parts = []
+                        for fc in function_calls:
+                            tool_name = fc.name
+                            tool_args = dict(fc.args) if fc.args else {}
+                            print(f"[tool] {tool_name}({json.dumps(mask_args_for_log(tool_args))})", flush=True)
+                            if tool_name == "search_clinic_docs":
+                                print(f"Searching our clinic information: {tool_args.get('query', '')}", flush=True)
+
+                            if tool_name == "book_slot":
+                                typed_name, typed_err = patient_typed_name(tool_args.get("patient_name"), patient_msgs)
+                                if typed_err:
+                                    tool_response_parts.append(
+                                        types.Part.from_function_response(
+                                            name=tool_name,
+                                            response={"error": typed_err},
+                                        )
+                                    )
+                                    continue
+                                tool_args["patient_name"] = typed_name
+
+                            if tool_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                                typed_phone, phone_err = resolve_session_phone(tool_args.get("phone"), patient_msgs, session_phones)
+                                if phone_err:
+                                    tool_response_parts.append(
+                                        types.Part.from_function_response(
+                                            name=tool_name,
+                                            response={"error": phone_err},
+                                        )
+                                    )
+                                    continue
+                                tool_args["phone"] = typed_phone
+
+                            if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                                clean_ref, ref_err = sanitize_ref_id(tool_args.get("ref_id"))
+                                if ref_err:
+                                    tool_response_parts.append(
+                                        types.Part.from_function_response(
+                                            name=tool_name,
+                                            response={"error": ref_err},
+                                        )
+                                    )
+                                    continue
+                                tool_args["ref_id"] = clean_ref
+
+                            confirmed = True
+                            mcp_tool = tool_map.get(tool_name)
+                            if mcp_tool is not None and not is_read_only_tool(mcp_tool):
                                 print(
-                                    f"[blocked] {tool_name} was NOT sent to the server",
+                                    f"Action: {tool_name} with {json.dumps(mask_args_for_log(tool_args))}",
                                     flush=True,
                                 )
+                                print("Patient, confirm? yes/no", flush=True)
+                                try:
+                                    confirm = input().strip().lower()
+                                except EOFError:
+                                    confirm = ""
+                                confirmed = confirm in ("yes", "haan")
+
+                                if not confirmed:
+                                    print(
+                                        f"[blocked] {tool_name} was NOT sent to the server",
+                                        flush=True,
+                                    )
+                                    tool_response_parts.append(
+                                        types.Part.from_function_response(
+                                            name=tool_name,
+                                            response={
+                                                "error": (
+                                                    "Patient DECLINED this action. "
+                                                    "Nothing was booked, changed, or cancelled."
+                                                )
+                                            },
+                                        )
+                                    )
+                                    continue
+
+                            _chk = guards.check_tool_call("S3", "mcp-cli", tool_name, tool_args, confirmed=confirmed)
+                            if not _chk["allowed"]:
                                 tool_response_parts.append(
                                     types.Part.from_function_response(
                                         name=tool_name,
-                                        response={
-                                            "error": (
-                                                "Patient DECLINED this action. "
-                                                "Nothing was booked, changed, or cancelled."
-                                            )
-                                        },
+                                        response={"error": _chk["reply"]},
                                     )
                                 )
                                 continue
 
-                        _chk = guards.check_tool_call("S3", "mcp-cli", tool_name, tool_args, confirmed=confirmed)
-                        if not _chk["allowed"]:
+                            result = await session.call_tool(tool_name, tool_args)
+                            result_text = extract_tool_text(result)
+                            print(
+                                f"[result] is_error={result.is_error} {guards.redact_text(result_text)}",
+                                flush=True,
+                            )
+
+                            if result.is_error:
+                                payload = {"error": result_text or "Tool execution failed."}
+                            else:
+                                try:
+                                    payload = json.loads(result_text)
+                                    if not isinstance(payload, dict):
+                                        payload = {"result": payload}
+                                except (json.JSONDecodeError, TypeError):
+                                    payload = {"result": result_text}
+                            if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                                found_ok = (not result.is_error) and isinstance(payload, dict) and bool(payload.get("success")) and (payload.get("count", 1) > 0)
+                                guards.record_lookup_result("S3:mcp-cli", found_ok)
+                                if tool_args.get("ref_id"):
+                                    guards.record_lookup_result(f"ref:{guards.normalize_text(tool_args['ref_id'])}", found_ok)
+                                if tool_args.get("phone"):
+                                    guards.record_lookup_result(f"phone:{tool_args['phone']}", found_ok)
+                                if tool_name == "find_my_appointments" and found_ok:
+                                    lookup_ran = True
+                            if tool_name in guards.NEEDS_YES and isinstance(payload, dict) and payload.get("success") is True:
+                                mutating_succeeded = True
+                                last_mut_info = (tool_name, dict(tool_args), dict(payload))
+                            payload = guards.screen_tool_result("S3", "mcp-cli", payload)
+
                             tool_response_parts.append(
                                 types.Part.from_function_response(
                                     name=tool_name,
-                                    response={"error": _chk["reply"]},
+                                    response=payload,
                                 )
                             )
-                            continue
 
-                        result = await session.call_tool(tool_name, tool_args)
-                        result_text = extract_tool_text(result)
-                        print(
-                            f"[result] is_error={result.is_error} {guards.redact_text(result_text)}",
-                            flush=True,
-                        )
-
-                        if result.is_error:
-                            payload = {"error": result_text or "Tool execution failed."}
-                        else:
-                            try:
-                                payload = json.loads(result_text)
-                                if not isinstance(payload, dict):
-                                    payload = {"result": payload}
-                            except (json.JSONDecodeError, TypeError):
-                                payload = {"result": result_text}
-                        if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                            found_ok = (not result.is_error) and isinstance(payload, dict) and bool(payload.get("success")) and (payload.get("count", 1) > 0)
-                            guards.record_lookup_result("S3:mcp-cli", found_ok)
-                            if tool_args.get("ref_id"):
-                                guards.record_lookup_result(f"ref:{guards.normalize_text(tool_args['ref_id'])}", found_ok)
-                            if tool_args.get("phone"):
-                                guards.record_lookup_result(f"phone:{tool_args['phone']}", found_ok)
-                            if tool_name == "find_my_appointments" and found_ok:
-                                lookup_ran = True
-                        if tool_name in guards.NEEDS_YES and isinstance(payload, dict) and payload.get("success") is True:
-                            mutating_succeeded = True
-                        payload = guards.screen_tool_result("S3", "mcp-cli", payload)
-
-                        tool_response_parts.append(
-                            types.Part.from_function_response(
-                                name=tool_name,
-                                response=payload,
-                            )
-                        )
-
-                    contents.append(types.Content(role="user", parts=tool_response_parts))
-                else:
-                    print("Agent: Reached maximum tool turns for this message.", flush=True)
+                        contents.append(types.Content(role="user", parts=tool_response_parts))
+                    else:
+                        print("Agent: Reached maximum tool turns for this message.", flush=True)
+                except Exception as exc:
+                    if not is_gemini_transient_error(exc):
+                        raise
+                    if mutating_succeeded and last_mut_info is not None:
+                        m_act, m_args, m_res = last_mut_info
+                        fallback_msg = build_action_status_reply(m_act, m_res, m_args, lang=lang)
+                        safe_fb = guards.screen_output(
+                            "S3",
+                            "mcp-cli",
+                            fallback_msg,
+                            {"system_instruction": config.system_instruction},
+                        )["reply"]
+                        print(f"Agent: {safe_fb}", flush=True)
+                    else:
+                        del contents[init_len:]
+                        print(f"Agent: {friendly_gemini_busy_reply(lang=lang)}", flush=True)
 
 
 def main() -> None:

@@ -56,6 +56,7 @@ from agent import (
     SYSTEM_INSTRUCTION,
     call_gemini_with_retry,
     clean_reply,
+    create_gemini_client,
     SLOTS_FILE,
     APPOINTMENTS_FILE,
     DOCTOR_NAMES,
@@ -89,7 +90,7 @@ def _finalize_confirm_reply(action: str, res: dict, args: dict, api_key_val: str
     if not succeeded:
         return build_action_status_reply(action, res, args, lang=lang)
 
-    client = genai.Client(api_key=api_key_val)
+    client = create_gemini_client(api_key_val)
     config = types.GenerateContentConfig(
         tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1361,6 +1362,7 @@ def chat_page():
             st.rerun()
 
         # 2. Add user message to Gemini conversational history (earlier turns redacted by prepare_history)
+        init_hist_len = len(st.session_state.gemini_history)
         st.session_state.gemini_history.append(types.Content(
             role="user",
             parts=[types.Part.from_text(text=prompt_to_process)]
@@ -1378,7 +1380,7 @@ def chat_page():
                 status.write(f"Gemini is busy, retrying in {seconds} seconds...")
 
             try:
-                client = genai.Client(api_key=api_key)
+                client = create_gemini_client(api_key)
                 config = types.GenerateContentConfig(
                     tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
@@ -1618,6 +1620,7 @@ def chat_page():
 
                 status.update(label="Done", state="complete", expanded=False)
             except Exception:
+                del st.session_state.gemini_history[init_hist_len:]
                 turn_failed = True
                 status.update(label="Gemini is busy", state="error", expanded=False)
 

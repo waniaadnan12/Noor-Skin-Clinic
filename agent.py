@@ -2215,8 +2215,54 @@ RULES & POLICIES:
     return base_inst
 SYSTEM_INSTRUCTION = get_system_instruction()
 
+GEMINI_TIMEOUT_MS = 60000
+
+
+def create_gemini_client(api_key_val: str) -> genai.Client:
+    """Create a Gemini client configured with a 60-second HTTP request timeout."""
+    return genai.Client(
+        api_key=api_key_val,
+        http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+    )
+
+
+def _is_timeout_error(exc: Exception) -> bool:
+    """Return True if exc looks like an HTTP/socket/request timeout."""
+    if isinstance(exc, TimeoutError):
+        return True
+    mod = getattr(type(exc), "__module__", "") or ""
+    name_low = type(exc).__name__.lower()
+    err_low = str(exc).lower()
+    if "timeout" in name_low or "timed out" in err_low or "readtimeout" in err_low or "connecttimeout" in err_low or "504" in err_low:
+        return True
+    if mod.startswith(("httpx", "httpcore")) and "timeout" in (name_low + " " + err_low):
+        return True
+    return False
+
+
+def is_gemini_transient_error(exc: Exception) -> bool:
+    """Return True for Gemini rate-limit, busy, timeout, or transient network errors."""
+    if _is_timeout_error(exc) or isinstance(exc, ConnectionError):
+        return True
+    mod = getattr(type(exc), "__module__", "") or ""
+    if mod.startswith(("httpx", "httpcore", "urllib", "ssl", "socket", "aiohttp")):
+        return True
+    err_str = f"{type(exc).__name__}: {exc}".lower()
+    return any(
+        tok in err_str
+        for tok in ("429", "503", "504", "quota", "resource_exhausted", "unavailable", "overloaded", "deadline")
+    )
+
+
+def friendly_gemini_busy_reply(lang: str = "English") -> str:
+    """Patient-facing busy/timeout message that never claims a booking was made."""
+    if lang == "Roman Urdu":
+        return "Gemini abhi masroof hai ya jawab dene mein der lag rahi hai. Baraye meharbani kuch der baad dobara koshish karein."
+    return "Gemini is busy right now. Please try again in a moment."
+
+
 def call_gemini_with_retry(client: genai.Client, model: str, contents: list, config: types.GenerateContentConfig, max_retries: int = 6, on_wait=None) -> types.GenerateContentResponse:
-    """Call Gemini API with automatic retry and backoff on 429 and 503 errors."""
+    """Call Gemini API with automatic retry and backoff on 429, 503, and timeout errors."""
     wait_time = 3.0
     for attempt in range(max_retries):
         try:
@@ -2227,18 +2273,17 @@ def call_gemini_with_retry(client: genai.Client, model: str, contents: list, con
             )
             return response
         except Exception as e:
-            err_str = str(e).lower()
-            is_busy = ("429" in err_str or "503" in err_str or 
-                       "quota" in err_str or "resource_exhausted" in err_str or 
-                       "unavailable" in err_str)
-            if is_busy and attempt < max_retries - 1:
+            is_to = _is_timeout_error(e)
+            is_busy = is_gemini_transient_error(e)
+            retry_cap = min(max_retries - 1, 1) if is_to else (max_retries - 1)
+            if is_busy and attempt < retry_cap:
                 delay_match = re.search(r"retry in ([0-9.]+)s", str(e), re.IGNORECASE)
                 if not delay_match:
                     delay_match = re.search(r"retrydelay['\"]:\s*['\"]([0-9.]+)s", str(e), re.IGNORECASE)
                 if delay_match:
                     sleep_sec = float(delay_match.group(1)) + 1.0
                 else:
-                    sleep_sec = wait_time
+                    sleep_sec = 2.0 if is_to else wait_time
                     wait_time = min(wait_time * 2, 60.0)
                 wait_seconds = int(sleep_sec)
                 print(f"[Gemini is busy. Waiting {wait_seconds}s before retrying...]")
@@ -2569,6 +2614,7 @@ def handle_message(
 
     call_llm = llm_fn or call_gemini_with_retry
     config.system_instruction = get_system_instruction(get_clinic_now(), include_docs_tool=True)
+    init_history_len = len(history)
     history.append(types.Content(
         role="user",
         parts=[types.Part.from_text(text=user_input)]
@@ -2577,6 +2623,7 @@ def handle_message(
     final_text = ""
     own_patient = ""
     mutating_succeeded = False
+    last_mutating_info = None
     lookup_ran = False
     session_phones = guards.get_session_phones("S1", session_id)
     patient_msgs = [
@@ -2586,100 +2633,112 @@ def handle_message(
         for p in (getattr(m, "parts", None) or [])
         if getattr(p, "text", None) is not None
     ]
-    for _ in range(5):
-        prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
-        response = call_llm(client, model_name, prepared, config)
+    lang = detect_patient_language(patient_msgs)
+    try:
+        for _ in range(5):
+            prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
+            response = call_llm(client, model_name, prepared, config)
 
-        if response.function_calls:
-            fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
-            history.append(types.Content(role="model", parts=fc_parts))
+            if response.function_calls:
+                fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
+                history.append(types.Content(role="model", parts=fc_parts))
 
-            tool_response_parts = []
-            for fn_call in response.function_calls:
-                fn_name = fn_call.name
-                fn_args = dict(fn_call.args or {})
-                if fn_args.get("patient_name"):
-                    own_patient = str(fn_args["patient_name"])
+                tool_response_parts = []
+                for fn_call in response.function_calls:
+                    fn_name = fn_call.name
+                    fn_args = dict(fn_call.args or {})
+                    if fn_args.get("patient_name"):
+                        own_patient = str(fn_args["patient_name"])
 
-                if fn_name == "book_slot":
-                    typed_name, typed_err = patient_typed_name(fn_args.get("patient_name"), patient_msgs)
-                    if typed_err:
-                        result = guards.screen_tool_result("S1", session_id, {"success": False, "error": typed_err})
-                        tool_response_parts.append(
-                            types.Part.from_function_response(name=fn_name, response={"result": result})
-                        )
-                        continue
-                    fn_args["patient_name"] = typed_name
+                    if fn_name == "book_slot":
+                        typed_name, typed_err = patient_typed_name(fn_args.get("patient_name"), patient_msgs)
+                        if typed_err:
+                            result = guards.screen_tool_result("S1", session_id, {"success": False, "error": typed_err})
+                            tool_response_parts.append(
+                                types.Part.from_function_response(name=fn_name, response={"result": result})
+                            )
+                            continue
+                        fn_args["patient_name"] = typed_name
 
-                if fn_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                    typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
-                    if phone_err:
-                        result = guards.screen_tool_result("S1", session_id, {"success": False, "error": phone_err})
-                        tool_response_parts.append(
-                            types.Part.from_function_response(name=fn_name, response={"result": result})
-                        )
-                        continue
-                    fn_args["phone"] = typed_phone
+                    if fn_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                        typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
+                        if phone_err:
+                            result = guards.screen_tool_result("S1", session_id, {"success": False, "error": phone_err})
+                            tool_response_parts.append(
+                                types.Part.from_function_response(name=fn_name, response={"result": result})
+                            )
+                            continue
+                        fn_args["phone"] = typed_phone
 
-                if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                    clean_ref, ref_err = sanitize_ref_id(fn_args.get("ref_id"))
-                    if ref_err:
-                        result = guards.screen_tool_result("S1", session_id, {"success": False, "error": ref_err})
-                        tool_response_parts.append(
-                            types.Part.from_function_response(name=fn_name, response={"result": result})
-                        )
-                        continue
-                    fn_args["ref_id"] = clean_ref
-
-                confirmed = True
-                if fn_name in guards.NEEDS_YES:
-                    if confirm_fn is not None:
-                        confirmed = bool(confirm_fn(fn_name, mask_args_for_log(fn_args)))
-                    else:
-                        print(f"\nAction: {fn_name} {mask_args_for_log(fn_args)}")
-                        print("Patient, confirm? yes/no", flush=True)
-                        ans = input("> ").strip().lower()
-                        confirmed = ans in ("yes", "y", "haan", "ji")
-
-                chk = guards.check_tool_call("S1", session_id, fn_name, fn_args, confirmed=confirmed)
-                if not chk["allowed"]:
-                    result = {"success": False, "error": chk["reply"]}
-                elif fn_name in tool_map:
-                    if fn_name == "search_clinic_docs":
-                        print(f"Searching our clinic information: {fn_args.get('query', '')}")
-                    result = tool_map[fn_name](**fn_args)
-                    if fn_name == "find_my_appointments" and result.get("count", 0) > 0:
-                        lookup_ran = True
-                    if fn_name in guards.NEEDS_YES and isinstance(result, dict) and result.get("success") is True:
-                        mutating_succeeded = True
                     if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                        found = bool(result.get("success")) and (result.get("count", 1) > 0)
-                        guards.record_lookup_result(f"S1:{session_id}", found)
-                        if fn_args.get("ref_id"):
-                            guards.record_lookup_result(f"ref:{guards.normalize_text(fn_args['ref_id'])}", found)
-                        if fn_args.get("phone"):
-                            guards.record_lookup_result(f"phone:{_normalize_phone_digits(fn_args['phone'])}", found)
-                else:
-                    result = {"error": f"Unknown tool '{fn_name}'"}
+                        clean_ref, ref_err = sanitize_ref_id(fn_args.get("ref_id"))
+                        if ref_err:
+                            result = guards.screen_tool_result("S1", session_id, {"success": False, "error": ref_err})
+                            tool_response_parts.append(
+                                types.Part.from_function_response(name=fn_name, response={"result": result})
+                            )
+                            continue
+                        fn_args["ref_id"] = clean_ref
 
-                result = guards.screen_tool_result("S1", session_id, result)
-                tool_response_parts.append(
-                    types.Part.from_function_response(name=fn_name, response={"result": result})
-                )
+                    confirmed = True
+                    if fn_name in guards.NEEDS_YES:
+                        if confirm_fn is not None:
+                            confirmed = bool(confirm_fn(fn_name, mask_args_for_log(fn_args)))
+                        else:
+                            print(f"\nAction: {fn_name} {mask_args_for_log(fn_args)}")
+                            print("Patient, confirm? yes/no", flush=True)
+                            ans = input("> ").strip().lower()
+                            confirmed = ans in ("yes", "y", "haan", "ji")
 
-            history.append(types.Content(role="user", parts=tool_response_parts))
+                    chk = guards.check_tool_call("S1", session_id, fn_name, fn_args, confirmed=confirmed)
+                    if not chk["allowed"]:
+                        result = {"success": False, "error": chk["reply"]}
+                    elif fn_name in tool_map:
+                        if fn_name == "search_clinic_docs":
+                            print(f"Searching our clinic information: {fn_args.get('query', '')}")
+                        result = tool_map[fn_name](**fn_args)
+                        if fn_name == "find_my_appointments" and result.get("count", 0) > 0:
+                            lookup_ran = True
+                        if fn_name in guards.NEEDS_YES and isinstance(result, dict) and result.get("success") is True:
+                            mutating_succeeded = True
+                            last_mutating_info = (fn_name, dict(fn_args), dict(result))
+                        if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                            found = bool(result.get("success")) and (result.get("count", 1) > 0)
+                            guards.record_lookup_result(f"S1:{session_id}", found)
+                            if fn_args.get("ref_id"):
+                                guards.record_lookup_result(f"ref:{guards.normalize_text(fn_args['ref_id'])}", found)
+                            if fn_args.get("phone"):
+                                guards.record_lookup_result(f"phone:{_normalize_phone_digits(fn_args['phone'])}", found)
+                    else:
+                        result = {"error": f"Unknown tool '{fn_name}'"}
+
+                    result = guards.screen_tool_result("S1", session_id, result)
+                    tool_response_parts.append(
+                        types.Part.from_function_response(name=fn_name, response={"result": result})
+                    )
+
+                history.append(types.Content(role="user", parts=tool_response_parts))
+            else:
+                if response.candidates and response.candidates[0].content:
+                    history.append(response.candidates[0].content)
+                final_text = response.text or ""
+                break
+
+        if not final_text:
+            prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
+            summary_resp = call_llm(client, model_name, prepared, config)
+            if summary_resp.candidates and summary_resp.candidates[0].content:
+                history.append(summary_resp.candidates[0].content)
+            final_text = summary_resp.text or ""
+    except Exception as exc:
+        if not is_gemini_transient_error(exc):
+            raise
+        if mutating_succeeded and last_mutating_info is not None:
+            m_act, m_args, m_res = last_mutating_info
+            final_text = build_action_status_reply(m_act, m_res, m_args, lang=lang)
         else:
-            if response.candidates and response.candidates[0].content:
-                history.append(response.candidates[0].content)
-            final_text = response.text or ""
-            break
-
-    if not final_text:
-        prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
-        summary_resp = call_llm(client, model_name, prepared, config)
-        if summary_resp.candidates and summary_resp.candidates[0].content:
-            history.append(summary_resp.candidates[0].content)
-        final_text = summary_resp.text or ""
+            del history[init_history_len:]
+            return friendly_gemini_busy_reply(lang=lang)
 
     cleaned = clean_reply(final_text)
     cleaned = guard_unconfirmed_mutation_reply(
@@ -2710,7 +2769,7 @@ def main():
     print("Type 'bye' to exit the chat at any time.")
     print("=" * 60)
 
-    client = genai.Client(api_key=api_key)
+    client = create_gemini_client(api_key)
     model_name = MODEL_NAME
 
     from clinic_rag import search_clinic_docs

@@ -122,7 +122,7 @@ SUITES = [
     ("Guardrails Attack Lab", "attack_lab_clinic.py", [sys.executable, "attack_lab_clinic.py", "--all"], 180, _judge_attack_lab),
     ("MCP Injection Suite", "test_injection.py", [sys.executable, "test_injection.py"], 300, _judge_test_injection),
     ("MCP Agent E2E", "test_mcp_agent.py", [sys.executable, "test_mcp_agent.py"], 180, _judge_test_mcp_agent),
-    ("Tool Selection Eval", "test_tools.py", [sys.executable, "test_tools.py"], 300, _judge_test_tools),
+    ("Tool Selection Eval", "test_tools.py", [sys.executable, "test_tools.py"], 1200, _judge_test_tools),
 ]
 
 
