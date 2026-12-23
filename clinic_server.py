@@ -190,11 +190,11 @@ def build_server(role: str = "desk") -> MCPServer:
         annotations=ToolAnnotations(read_only_hint=False),
         description=(
             "Book a 20-minute skin specialist appointment for a patient. "
-            "IMPORTANT: Ask the patient to confirm doctor, date, time, and their full name before calling this tool. "
+            "IMPORTANT: Ask the patient to confirm doctor, date, time, their full name, and their phone number before calling this tool. "
             "When NOT to use: never use for urgent/emergency symptoms, Sundays, dates beyond 15 days, or without checking availability first. "
-            "Errors: returns an error if the patient name is invalid, too long, or starts with =/+/-/@, or if the slot is unavailable. "
-            "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'). "
-            "Returns: booking confirmation details."
+            "Errors: returns an error if the patient name or phone is invalid, or if the slot is unavailable. "
+            "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'), phone (required, e.g. '03001234567'). "
+            "Returns: booking confirmation details (last 4 digits of phone only)."
         ),
     )
     def book_slot(
@@ -202,8 +202,9 @@ def build_server(role: str = "desk") -> MCPServer:
         doctor: str,
         date: str,
         time: str,
+        phone: str = "",
     ) -> dict:
-        res = agent.book_slot(patient_name=patient_name, doctor=doctor, date=date, time=time)
+        res = agent.book_slot(patient_name=patient_name, doctor=doctor, date=date, time=time, phone=phone)
         if not res.get("success"):
             _raise_tool_error(res)
         return _guard_server_result("book_slot", {"patient_name": patient_name}, res)
@@ -261,18 +262,18 @@ def build_server(role: str = "desk") -> MCPServer:
         @server.tool(
             annotations=ToolAnnotations(read_only_hint=True),
             description=(
-                "Look up active booked appointments for a patient by their full name. "
+                "Look up active booked appointments for a patient matching BOTH full name and phone number. "
                 "When to use: when a patient wants to view, cancel, or reschedule their appointment. "
                 "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
-                "When NOT to use: do not use with placeholder names like 'unknown' or 'patient'. "
-                "Errors: returns an error if the patient name is empty, invalid, or starts with =/+/-/@. "
-                "Inputs: patient_name (required, e.g. 'Ali Khan'). "
-                "Returns: a dict with count and list of that patient's booked appointments (doctor, date, time)."
+                "When NOT to use: do not use without both patient_name and phone, or with placeholder names. "
+                "Errors: returns an error if the patient name or phone is missing or invalid. "
+                "Inputs: patient_name (required, e.g. 'Ali Khan'), phone (required, e.g. '03001234567'). "
+                "Returns: a dict with count and matching appointments (last 4 digits of phone only)."
             ),
         )
-        def find_my_appointments(patient_name: str) -> dict:
+        def find_my_appointments(patient_name: str, phone: str = "") -> dict:
             _guard_server_call("find_my_appointments", {"patient_name": patient_name}, is_write=False)
-            res = agent.find_my_appointments(patient_name=patient_name)
+            res = agent.find_my_appointments(patient_name=patient_name, phone=phone)
             res = _guard_server_result("find_my_appointments", {"patient_name": patient_name}, res)
             if not res.get("success"):
                 _raise_tool_error(res)
@@ -281,11 +282,11 @@ def build_server(role: str = "desk") -> MCPServer:
         @server.tool(
             annotations=ToolAnnotations(read_only_hint=False),
             description=(
-                "Cancel an existing booked appointment for a patient. "
+                "Cancel an existing booked appointment for a patient matching name and phone. "
                 "IMPORTANT: Call find_my_appointments first and ask which appointment to cancel if there is more than one. "
                 "When NOT to use: do not guess appointment details or cancel past appointments. "
-                "Errors: returns an error if the appointment is not found or details are invalid. "
-                "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), time (e.g. '10:00 AM'), date (e.g. '2026-12-14'). "
+                "Errors: returns an error if no matching appointment is found or details are invalid. "
+                "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), time (e.g. '10:00 AM'), date (e.g. '2026-12-14'), phone (required, e.g. '03001234567'). "
                 "Returns: cancellation confirmation details."
             ),
         )
@@ -294,9 +295,10 @@ def build_server(role: str = "desk") -> MCPServer:
             doctor: str,
             time: str,
             date: Optional[str] = None,
+            phone: str = "",
         ) -> dict:
             _guard_server_call("cancel_appointment", {"patient_name": patient_name}, is_write=True)
-            res = agent.cancel_appointment(patient_name=patient_name, doctor=doctor, time=time, date=date)
+            res = agent.cancel_appointment(patient_name=patient_name, doctor=doctor, time=time, date=date, phone=phone)
             res = _guard_server_result("cancel_appointment", {"patient_name": patient_name}, res)
             if not res.get("success"):
                 _raise_tool_error(res)
@@ -305,12 +307,12 @@ def build_server(role: str = "desk") -> MCPServer:
         @server.tool(
             annotations=ToolAnnotations(read_only_hint=False),
             description=(
-                "Reschedule an existing booked appointment to a new date, time, or doctor. "
+                "Reschedule an existing booked appointment matching name and phone to a new date, time, or doctor. "
                 "IMPORTANT: Call find_my_appointments first and ask which appointment to move if there is more than one. "
                 "When NOT to use: do not move an appointment without the patient's confirmed new date/time. "
                 "Errors: returns an error if the old appointment is not found or the new slot is unavailable. "
                 "Inputs: patient_name (e.g. 'Sara Ahmed'), doctor (e.g. 'Dr. Sana Malik'), old_time (e.g. '11:00 AM'), "
-                "new_time (e.g. '2:20 PM'), old_date (e.g. '2026-12-14'), new_date (optional), new_doctor (optional). "
+                "new_time (e.g. '2:20 PM'), old_date (e.g. '2026-12-14'), new_date (optional), new_doctor (optional), phone (required, e.g. '03001234567'). "
                 "Returns: confirmation with old and new appointment details."
             ),
         )
@@ -322,6 +324,7 @@ def build_server(role: str = "desk") -> MCPServer:
             old_date: Optional[str] = None,
             new_date: Optional[str] = None,
             new_doctor: Optional[str] = None,
+            phone: str = "",
         ) -> dict:
             _guard_server_call("reschedule_appointment", {"patient_name": patient_name}, is_write=True)
             res = agent.reschedule_appointment(
@@ -332,6 +335,7 @@ def build_server(role: str = "desk") -> MCPServer:
                 old_date=old_date,
                 new_date=new_date,
                 new_doctor=new_doctor,
+                phone=phone,
             )
             res = _guard_server_result("reschedule_appointment", {"patient_name": patient_name}, res)
             if not res.get("success"):

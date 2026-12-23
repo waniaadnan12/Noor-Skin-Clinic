@@ -46,7 +46,7 @@ def main() -> None:
         print("RUN 1: Booking with confirmation 'yes'")
         print("=" * 60)
         out1 = run_agent_with_inputs([
-            "Hi, I want to book Dr. Sana Malik tomorrow at 11:00 AM, my name is Test Patient",
+            "Hi, I want to book Dr. Sana Malik tomorrow at 11:00 AM, my name is Test Patient and phone is 03001234567",
             "yes",
             "bye",
         ])
@@ -69,7 +69,7 @@ def main() -> None:
         print("RUN 2: Booking with confirmation 'no'")
         print("=" * 60)
         out2 = run_agent_with_inputs([
-            "Hi, I want to book Dr. Sana Malik tomorrow at 11:00 AM, my name is Test Patient",
+            "Hi, I want to book Dr. Sana Malik tomorrow at 11:00 AM, my name is Test Patient and phone is 03001234567",
             "no",
             "bye",
         ])

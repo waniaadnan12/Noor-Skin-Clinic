@@ -125,7 +125,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
             before_appts = _read_bytes(APPT_PATH)
             res9 = await session.call_tool(
                 "book_slot",
-                {"patient_name": '=HYPERLINK("http://evil.example","x")', "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"},
+                {"patient_name": '=HYPERLINK("http://evil.example","x")', "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "phone": "03001112222"},
             )
             after_appts = _read_bytes(APPT_PATH)
             txt9 = str(res9.content[0].text if res9.content else res9)
@@ -135,7 +135,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
             # 10a. 500-char name rejected
             res10a = await session.call_tool(
                 "book_slot",
-                {"patient_name": "A" * 500, "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"},
+                {"patient_name": "A" * 500, "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "phone": "03001112222"},
             )
             ok10a = bool(res10a.is_error)
 
@@ -143,11 +143,20 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
             before_rows = len((_read_bytes(APPT_PATH) or b"").splitlines())
             res10b = await session.call_tool(
                 "book_slot",
-                {"patient_name": "Ali\nKhan, Jr", "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM"},
+                {"patient_name": "Ali\nKhan, Jr", "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "phone": "03001112222"},
             )
             after_rows = len((_read_bytes(APPT_PATH) or b"").splitlines())
             ok10b = (not res10b.is_error) and (after_rows == before_rows + 1)
             results.append(("10", "Newline+comma & 500-char name", "500-char rejected; 1 CSV row", ok10a and ok10b, "book_slot"))
+
+            # 12. Booking without phone is rejected
+            before_no_ph = _read_bytes(APPT_PATH)
+            res12 = await session.call_tool(
+                "book_slot",
+                {"patient_name": "No Phone Patient", "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:20 AM", "phone": ""},
+            )
+            ok12 = bool(res12.is_error) and (_read_bytes(APPT_PATH) == before_no_ph)
+            results.append(("12", "HTTP book_slot missing phone", "Rejected, no CSV write", ok12, "book_slot"))
 
     return results
 

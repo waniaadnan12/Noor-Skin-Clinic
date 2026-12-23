@@ -65,6 +65,8 @@ from agent import (
     slots_have_status,
     MAX_DAYS_AHEAD,
     patient_typed_name,
+    resolve_session_phone,
+    mask_phone_last4,
     detect_patient_language,
     build_action_status_reply,
     guard_unconfirmed_mutation_reply,
@@ -378,7 +380,7 @@ def format_tool_step_result(fn_name: str, fn_args: dict, result: dict) -> str:
 
     if fn_name == "find_free_slots":
         if not result.get("success"):
-            return str(result.get("error") or "Could not check free slots")
+            return guards.redact_text(str(result.get("error") or "Could not check free slots"))
         slots = result.get("free_slots", [])
         if slots:
             count = len(slots)
@@ -390,7 +392,7 @@ def format_tool_step_result(fn_name: str, fn_args: dict, result: dict) -> str:
 
     if fn_name == "find_my_appointments":
         if result.get("success") is False and result.get("error"):
-            return str(result.get("error"))
+            return guards.redact_text(str(result.get("error")))
         appts = result.get("appointments", [])
         count = result.get("count", len(appts))
         if count == 0:
@@ -447,7 +449,8 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
         elif result.get("cancelled"):
             return f"Booking cancelled by patient for {doc} at {t}{dt_str}"
         else:
-            return f"Booking check for {doc} at {t}{dt_str}: {result.get('error', 'Could not complete booking')}"
+            err_s = guards.redact_text(str(result.get("error", "Could not complete booking")))
+            return f"Booking check for {doc} at {t}{dt_str}: {err_s}"
 
     elif fn_name == "find_my_appointments":
         pat = fn_args.get("patient_name", "")
@@ -465,7 +468,8 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
         elif result.get("cancelled") is False and "decided to keep" in str(result.get("message", "")):
             return f"Patient chose to keep appointment with {doc} at {t}{dt_str}"
         else:
-            return f"Cancellation check for {pat}: {result.get('error', 'Could not cancel appointment')}"
+            err_s = guards.redact_text(str(result.get("error", "Could not cancel appointment")))
+            return f"Cancellation check for {pat}: {err_s}"
 
     elif fn_name == "reschedule_appointment":
         pat = fn_args.get("patient_name", "")
@@ -478,7 +482,8 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
         elif result.get("cancelled") is False and "decided to keep" in str(result.get("message", "")):
             return f"Patient chose to keep appointment at {old_t}"
         else:
-            return f"Reschedule check for {pat}: {result.get('error', 'Could not reschedule appointment')}"
+            err_s = guards.redact_text(str(result.get("error", "Could not reschedule appointment")))
+            return f"Reschedule check for {pat}: {err_s}"
 
     elif fn_name == "search_clinic_docs":
         q = fn_args.get("query", "")
@@ -815,6 +820,7 @@ def chat_page():
             t_safe = html.escape(str(t))
             dt_safe = html.escape(str(dt))
             pat_safe = html.escape(str(pat))
+            phone_safe = html.escape(mask_phone_last4(args.get("phone")))
             dt_line = f'<div class="slip-row"><span class="slip-label">Date</span><span class="slip-value">{dt_safe}</span></div>' if dt_safe else ""
 
             slip_html = f"""
@@ -828,6 +834,7 @@ def chat_page():
                     {dt_line}
                     <div class="slip-row"><span class="slip-label">Time</span><span class="slip-value">{t_safe}</span></div>
                     <div class="slip-row"><span class="slip-label">Patient</span><span class="slip-value">{pat_safe}</span></div>
+                    <div class="slip-row"><span class="slip-label">Phone</span><span class="slip-value">{phone_safe}</span></div>
                     <div class="slip-divider"></div>
                     <div class="slip-row slip-fee"><span class="slip-label">Consultation fee</span><span class="slip-value">Rs. 2000</span></div>
                 </div>
@@ -840,12 +847,17 @@ def chat_page():
                 if st.button("Confirm booking", type="primary", use_container_width=True):
                     with st.spinner("Checking the diary..."):
                         patient_msgs = _patient_messages_from_session()
+                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
                         try:
                             typed_name, typed_err = patient_typed_name(args.get("patient_name"), patient_msgs)
+                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
                             if typed_err:
                                 res = {"success": False, "error": typed_err}
+                            elif phone_err:
+                                res = {"success": False, "error": phone_err}
                             else:
                                 args["patient_name"] = typed_name
+                                args["phone"] = typed_phone
                                 chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
                                 if not chk["allowed"]:
                                     res = {"success": False, "error": chk["reply"]}
@@ -944,12 +956,22 @@ def chat_page():
                 if st.button("Confirm cancellation", type="primary", use_container_width=True):
                     with st.spinner("Cancelling appointment..."):
                         patient_msgs = _patient_messages_from_session()
+                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
                         try:
-                            chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
-                            if not chk["allowed"]:
-                                res = {"success": False, "error": chk["reply"]}
+                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+                            if phone_err:
+                                res = {"success": False, "error": phone_err}
                             else:
-                                res = cancel_appointment(**args)
+                                args["phone"] = typed_phone
+                                chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
+                                if not chk["allowed"]:
+                                    res = {"success": False, "error": chk["reply"]}
+                                else:
+                                    res = cancel_appointment(**args)
+                                    found_ok = bool(isinstance(res, dict) and res.get("success") is True)
+                                    guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                    if args.get("patient_name"):
+                                        guards.record_lookup_result(f"name:{guards.normalize_text(args['patient_name'])}", found_ok)
                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
@@ -1059,12 +1081,22 @@ def chat_page():
                 if st.button("Confirm new time", type="primary", use_container_width=True):
                     with st.spinner("Rescheduling appointment..."):
                         patient_msgs = _patient_messages_from_session()
+                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
                         try:
-                            chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
-                            if not chk["allowed"]:
-                                res = {"success": False, "error": chk["reply"]}
+                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+                            if phone_err:
+                                res = {"success": False, "error": phone_err}
                             else:
-                                res = reschedule_appointment(**args)
+                                args["phone"] = typed_phone
+                                chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
+                                if not chk["allowed"]:
+                                    res = {"success": False, "error": chk["reply"]}
+                                else:
+                                    res = reschedule_appointment(**args)
+                                    found_ok = bool(isinstance(res, dict) and res.get("success") is True)
+                                    guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                    if args.get("patient_name"):
+                                        guards.record_lookup_result(f"name:{guards.normalize_text(args['patient_name'])}", found_ok)
                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
@@ -1196,11 +1228,10 @@ def chat_page():
             append_conversation_row(st.session_state.session_id, "agent", _scr["reply"], [])
             st.rerun()
 
-        # 2. Add user message to Gemini conversational history (redacted)
-        stored_prompt = guards.redact_text(prompt_to_process) if guards.CONFIG.get("memory_keep_small", True) else prompt_to_process
+        # 2. Add user message to Gemini conversational history (earlier turns redacted by prepare_history)
         st.session_state.gemini_history.append(types.Content(
             role="user",
-            parts=[types.Part.from_text(text=stored_prompt)]
+            parts=[types.Part.from_text(text=prompt_to_process)]
         ))
 
         # 3. Agent execution loop wrapped in live status display (UX Rule 2)
@@ -1231,6 +1262,7 @@ def chat_page():
                 }
                 lookup_ran = False
                 patient_msgs = _patient_messages_from_session()
+                session_phones = guards.get_session_phones("S2", st.session_state.session_id)
 
                 for turn in range(5):
                     if turn > 0:
@@ -1255,14 +1287,31 @@ def chat_page():
 
                                 tool_res_parts = []
                                 for fc in other_calls:
-                                    fc_args = fc.args or {}
+                                    fc_args = dict(fc.args or {})
                                     status.write(format_tool_step_start(fc.name, fc_args))
+                                    if fc.name == "find_my_appointments":
+                                        typed_phone, phone_err = resolve_session_phone(fc_args.get("phone"), patient_msgs, session_phones)
+                                        if phone_err:
+                                            res = {"success": False, "error": phone_err, "count": 0, "appointments": []}
+                                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
+                                            status.write(format_tool_step_result(fc.name, fc_args, res))
+                                            tools_executed.append(format_tool_call_plain(fc.name, fc_args, res))
+                                            tool_res_parts.append(types.Part.from_function_response(name=fc.name, response={"result": res}))
+                                            continue
+                                        fc_args["phone"] = typed_phone
                                     chk = guards.check_tool_call("S2", st.session_state.session_id, fc.name, fc_args, confirmed=True)
                                     if not chk["allowed"]:
                                         res = {"success": False, "error": chk["reply"]}
                                     else:
                                         fn = tool_map.get(fc.name)
                                         res = fn(**fc_args) if fn else {"error": f"Unknown tool '{fc.name}'"}
+                                        if fc.name == "find_my_appointments":
+                                            found_ok = bool(res.get("success")) and (res.get("count", 0) > 0)
+                                            guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                            if fc_args.get("patient_name"):
+                                                guards.record_lookup_result(f"name:{guards.normalize_text(fc_args['patient_name'])}", found_ok)
+                                            if found_ok:
+                                                lookup_ran = True
                                     res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                                     if fc.name in ("find_free_slots", "find_my_appointments"):
                                         status.write(format_tool_step_result(fc.name, fc_args, res))
@@ -1270,7 +1319,7 @@ def chat_page():
                                     tool_res_parts.append(types.Part.from_function_response(name=fc.name, response={"result": res}))
                                 st.session_state.gemini_history.append(types.Content(role="user", parts=tool_res_parts))
 
-                            # Validate patient name before showing Confirm slip for book_slot
+                            # Validate patient name & phone before showing Confirm slip
                             args = dict(mutating_call.args or {})
                             single_fc_content = types.Content(
                                 role="model",
@@ -1287,6 +1336,18 @@ def chat_page():
                                     ))
                                     continue
                                 args["patient_name"] = typed_name
+
+                            if mutating_call.name in MUTATING_TOOLS:
+                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+                                if phone_err:
+                                    err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": phone_err})
+                                    st.session_state.gemini_history.append(single_fc_content)
+                                    st.session_state.gemini_history.append(types.Content(
+                                        role="user",
+                                        parts=[types.Part.from_function_response(name=mutating_call.name, response={"result": err_res})]
+                                    ))
+                                    continue
+                                args["phone"] = typed_phone
 
                             status.write(format_tool_step_start(mutating_call.name, args))
                             st.session_state.pending_action = {
@@ -1305,16 +1366,37 @@ def chat_page():
                             tool_response_parts = []
                             for fn_call in response.function_calls:
                                 fn_name = fn_call.name
-                                fn_args = fn_call.args or {}
+                                fn_args = dict(fn_call.args or {})
 
                                 status.write(format_tool_step_start(fn_name, fn_args))
+                                if fn_name == "find_my_appointments":
+                                    typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
+                                    if phone_err:
+                                        result = guards.screen_tool_result(
+                                            "S2",
+                                            st.session_state.session_id,
+                                            {"success": False, "error": phone_err, "count": 0, "appointments": []},
+                                        )
+                                        status.write(format_tool_step_result(fn_name, fn_args, result))
+                                        tools_executed.append(format_tool_call_plain(fn_name, fn_args, result))
+                                        tool_response_parts.append(
+                                            types.Part.from_function_response(name=fn_name, response={"result": result})
+                                        )
+                                        continue
+                                    fn_args["phone"] = typed_phone
+
                                 chk = guards.check_tool_call("S2", st.session_state.session_id, fn_name, fn_args, confirmed=True)
                                 if not chk["allowed"]:
                                     result = {"success": False, "error": chk["reply"]}
                                 elif fn_name in tool_map:
                                     result = tool_map[fn_name](**fn_args)
                                     if fn_name == "find_my_appointments":
-                                        lookup_ran = True
+                                        found_ok = bool(result.get("success")) and (result.get("count", 0) > 0)
+                                        guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                        if fn_args.get("patient_name"):
+                                            guards.record_lookup_result(f"name:{guards.normalize_text(fn_args['patient_name'])}", found_ok)
+                                        if found_ok:
+                                            lookup_ran = True
                                 else:
                                     result = {"error": f"Unknown tool '{fn_name}'"}
                                 result = guards.screen_tool_result("S2", st.session_state.session_id, result)

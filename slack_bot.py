@@ -178,10 +178,10 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
             for m in stored_msgs
         ]
 
-    stored_user_text = guards.redact_text(combined_text) if guards.CONFIG.get("memory_keep_small", True) else combined_text
-    history.append(types.Content(role="user", parts=[types.Part.from_text(text=stored_user_text)]))
+    history.append(types.Content(role="user", parts=[types.Part.from_text(text=combined_text)]))
     prof = memory.get_profile(user_key)
     extra_names = [prof["display_name"]] if prof and prof.get("display_name") else []
+    session_phones = guards.get_session_phones("S5", user_id)
     patient_msgs = [
         str(getattr(p, "text", "") or "")
         for m in history
@@ -237,7 +237,7 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         for fc in fn_calls:
             fn_name = fc.name
             fn_args = dict(fc.args or {})
-            print(f"[Tool Call -> {thread_key}]: {fn_name}({fn_args})")
+            print(f"[Tool Call -> {thread_key}]: {fn_name}({agent.mask_args_for_log(fn_args)})")
             if fn_name == "search_clinic_docs":
                 print(f"Searching our clinic information: {fn_args.get('query', '')}")
 
@@ -254,6 +254,20 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                     ))
                     continue
                 fn_args["patient_name"] = typed_name
+
+                typed_phone, phone_err = agent.resolve_session_phone(
+                    fn_args.get("phone"),
+                    patient_msgs,
+                    session_phones,
+                )
+                if phone_err:
+                    tool_responses.append(types.Part.from_function_response(
+                        name=fn_name,
+                        response={"error": phone_err},
+                    ))
+                    continue
+                fn_args["phone"] = typed_phone
+
                 with _state_lock:
                     _pending_confirmations[thread_key] = {
                         "user_id": user_id,
@@ -268,6 +282,7 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                     f"- Date: {fn_args.get('date')}\n"
                     f"- Time: {fn_args.get('time')}\n"
                     f"- Patient: {fn_args.get('patient_name')}\n"
+                    f"- Phone: {agent.mask_phone_last4(fn_args.get('phone'))}\n"
                     f"Reply `yes` to confirm, or anything else to cancel."
                 )
                 print(f"[Slack Reply -> {thread_key}]: {confirm_msg}")
@@ -403,7 +418,7 @@ def handle_slack_event(body: dict, say: Callable) -> None:
     if not raw_text:
         return
 
-    print(f"[Incoming -> {thread_key}] ({user_id}): {raw_text}")
+    print(f"[Incoming -> {thread_key}] ({user_id}): {guards.redact_text(raw_text)}")
 
     # Check if this thread is waiting for a yes/no booking confirmation from the same user.
     with _state_lock:
@@ -415,7 +430,7 @@ def handle_slack_event(body: dict, say: Callable) -> None:
         if answer in ("yes", "haan", "ji"):
             env = _load_env()
             args = pending["args"]
-            print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({args})")
+            print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({agent.mask_args_for_log(args)})")
             res_text = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"], "book_slot", args))
             booked_created = False
             try:

@@ -179,6 +179,28 @@ def ensure_status_column(filepath: str = None):
     except Exception:
         pass
 
+
+def ensure_phone_column(filepath: str = None):
+    """Ensure appointments.csv has a 'phone' column; existing rows without phone get ''."""
+    target = filepath or APPOINTMENTS_FILE
+    if not os.path.exists(target) or os.path.getsize(target) == 0:
+        return
+    try:
+        with open(target, mode="r", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        if fieldnames and "phone" not in [fn.lower() for fn in fieldnames]:
+            fieldnames.append("phone")
+            for r in rows:
+                r.setdefault("phone", "")
+            with open(target, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+    except Exception:
+        pass
+
 def free_slot_in_timetable(doctor: str, time: str, filepath: str = None):
     """In old design with status in clinic_slots.csv, mark slot as free."""
     target = filepath or SLOTS_FILE
@@ -550,6 +572,137 @@ def patient_typed_name(
     if not name_tokens or not all(tok in msg_tokens for tok in name_tokens):
         return None, "Patient name was not provided by the patient. Please ask the patient for their full name before booking."
     return cleaned, None
+
+
+_PHONE_DIGIT_WORDS = {
+    "zero": "0", "sifar": "0",
+    "one": "1", "aik": "1", "ek": "1",
+    "two": "2", "do": "2",
+    "three": "3", "teen": "3",
+    "four": "4", "char": "4", "chaar": "4",
+    "five": "5", "panch": "5",
+    "six": "6", "chhe": "6",
+    "seven": "7", "saat": "7",
+    "eight": "8", "aath": "8",
+    "nine": "9", "nau": "9",
+}
+
+NO_MATCH_APPT_MSG = (
+    "No matching active appointment was found for those details. "
+    "Please double-check your name and phone number, or contact the clinic directly if you booked earlier without a phone number."
+)
+
+
+def _normalize_phone_digits(raw_digits: str) -> str:
+    d = re.sub(r"\D", "", str(raw_digits or ""))
+    if d.startswith("00923") and len(d) == 14:
+        d = "0" + d[4:]
+    elif d.startswith("923") and len(d) == 12:
+        d = "0" + d[2:]
+    return d
+
+
+def sanitize_phone(phone: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Validate and normalize a patient phone number. Returns (digits, error_message)."""
+    if phone is None:
+        return None, "A valid phone number is required."
+    raw = str(phone).strip()
+    if not raw or "[phone hidden]" in raw.lower() or "****" in raw:
+        return None, "A valid phone number is required."
+
+    word_pat = r"\b(?:" + "|".join(_PHONE_DIGIT_WORDS.keys()) + r")\b"
+    tokens = list(re.finditer(rf"(?:\d|{word_pat})", raw, flags=re.IGNORECASE))
+    if not tokens:
+        return None, "A valid phone number is required (e.g. 03001234567)."
+    digits = "".join(_PHONE_DIGIT_WORDS.get(m.group(0).lower(), m.group(0)) for m in tokens)
+    digits = _normalize_phone_digits(digits)
+
+    if len(digits) < 10 or len(digits) > 13:
+        return None, "Invalid phone number: please provide a 10-to-13 digit phone number."
+    if len(set(digits)) == 1 or digits in {"0123456789", "1234567890", "01234567890", "0210000000"}:
+        return None, "Invalid phone number. Please provide your real phone number."
+    try:
+        import guards
+        if digits in guards.CLINIC_PUBLIC_NUMBERS:
+            return None, "Please provide your own phone number, not the clinic's number."
+    except Exception:
+        pass
+    return digits, None
+
+
+def extract_phones(text: str) -> list[str]:
+    """Extract all valid normalized phone numbers present in text."""
+    s = str(text or "")
+    if not s:
+        return []
+    word_pat = r"\b(?:" + "|".join(_PHONE_DIGIT_WORDS.keys()) + r")\b"
+    tokens = list(re.finditer(rf"(?:\d|{word_pat})", s, flags=re.IGNORECASE))
+    if not tokens:
+        return []
+    groups: list[list[re.Match]] = [[tokens[0]]]
+    for m in tokens[1:]:
+        between = s[groups[-1][-1].end():m.start()]
+        if re.fullmatch(r"[\s\-\.\(\)/_+]*", between):
+            groups[-1].append(m)
+        else:
+            groups.append([m])
+
+    found: list[str] = []
+    for grp in groups:
+        raw_digits = "".join(_PHONE_DIGIT_WORDS.get(m.group(0).lower(), m.group(0)) for m in grp)
+        norm, err = sanitize_phone(raw_digits)
+        if not err and norm and norm not in found:
+            found.append(norm)
+    return found
+
+
+def mask_phone_last4(phone: Optional[str]) -> str:
+    """Mask a phone number so only the last 4 digits are ever shown."""
+    d = re.sub(r"\D", "", str(phone or ""))
+    if len(d) >= 4:
+        return f"****{d[-4:]}"
+    return "****"
+
+
+def mask_args_for_log(args: Optional[dict]) -> dict:
+    """Return a copy of tool args with phone masked to last 4 digits."""
+    out = dict(args or {})
+    if "phone" in out and out["phone"]:
+        out["phone"] = mask_phone_last4(str(out["phone"]))
+    return out
+
+
+def resolve_session_phone(
+    raw_phone: Optional[str],
+    patient_messages: list[str],
+    session_phones: Optional[list[str]] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Verify phone was actually typed by the patient in this chat, tolerating history redaction."""
+    typed: list[str] = []
+    for msg in (patient_messages or []):
+        for p in extract_phones(msg):
+            if p not in typed:
+                typed.append(p)
+    for p in (session_phones or []):
+        norm_sp, sp_err = sanitize_phone(p)
+        if not sp_err and norm_sp and norm_sp not in typed:
+            typed.append(norm_sp)
+
+    raw_str = str(raw_phone or "").strip()
+    if raw_str and "[phone hidden]" not in raw_str.lower() and "****" not in raw_str:
+        norm_p, p_err = sanitize_phone(raw_str)
+        if p_err or not norm_p:
+            return None, p_err or "A valid phone number is required."
+        if norm_p not in typed:
+            return None, "Phone number was not provided by the patient. Please ask the patient for their phone number."
+        return norm_p, None
+
+    # If earlier-turn redaction hid the phone from the LLM, fall back only when the patient already typed one.
+    if len(typed) == 1:
+        return typed[0], None
+    if len(typed) > 1:
+        return None, "Please ask the patient which phone number they would like to use."
+    return None, "Phone number is required. Please ask the patient for their phone number."
 
 
 _ROMAN_URDU_CUES = {
@@ -1140,12 +1293,13 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
         res["date"] = resolved_date
     return res
 
-def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None) -> dict:
+def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None, phone: str = "") -> dict:
     """Book an appointment for a patient with a specific doctor on a specific date and time.
     
-    Validates patient name, doctor, date, and time, and ensures the slot is currently free.
+    Validates patient name, phone number, doctor, date, and time, and ensures the slot is currently free.
     """
     ensure_status_column(APPOINTMENTS_FILE)
+    ensure_phone_column(APPOINTMENTS_FILE)
     use_dates = has_date_column(APPOINTMENTS_FILE)
 
     if not use_dates and time is None and date is not None:
@@ -1158,12 +1312,20 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
     now_karachi = get_clinic_now()
     today_date = now_karachi.date()
 
-    # 1. Validate patient name
+    # 1. Validate patient name and phone number
     cleaned_name, name_err = sanitize_patient_name(patient_name)
     if name_err:
         return {
             "success": False,
             "error": name_err,
+            "date": None
+        }
+
+    cleaned_phone, phone_err = sanitize_phone(phone)
+    if phone_err:
+        return {
+            "success": False,
+            "error": phone_err,
             "date": None
         }
 
@@ -1353,13 +1515,13 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
             writer = csv.writer(f)
             if not file_exists:
                 if use_dates:
-                    writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status"])
+                    writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status", "phone"])
                 else:
-                    writer.writerow(["patient_name", "doctor", "time", "booked_at", "status"])
+                    writer.writerow(["patient_name", "doctor", "time", "booked_at", "status", "phone"])
             if use_dates:
-                writer.writerow([cleaned_name, canonical_doctor, resolved_date, canonical_time, booked_at, "booked"])
+                writer.writerow([cleaned_name, canonical_doctor, resolved_date, canonical_time, booked_at, "booked", cleaned_phone])
             else:
-                writer.writerow([cleaned_name, canonical_doctor, canonical_time, booked_at, "booked"])
+                writer.writerow([cleaned_name, canonical_doctor, canonical_time, booked_at, "booked", cleaned_phone])
     except PermissionError:
         res = {
             "success": False,
@@ -1378,23 +1540,35 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
         "message": f"Appointment successfully booked for {cleaned_name} with {canonical_doctor}{date_str} at {canonical_time}.",
         "doctor": canonical_doctor,
         "time": canonical_time,
-        "patient_name": cleaned_name
+        "patient_name": cleaned_name,
+        "phone_last4": cleaned_phone[-4:],
     }
     if use_dates:
         res["date"] = resolved_date
     return res
 
-def find_my_appointments(patient_name: str) -> dict:
-    """Find all active booked appointments for a patient by name.
+def find_my_appointments(patient_name: str, phone: str = "") -> dict:
+    """Find all active booked appointments for a patient matching BOTH name and phone.
     
     Arguments:
     - patient_name: Full name of the patient (matching ignores case and extra spaces).
+    - phone: Patient's phone number used when booking.
     """
     cleaned_name, name_err = sanitize_patient_name(patient_name)
     if name_err:
         return {
             "success": False,
             "error": name_err,
+            "count": 0,
+            "appointments": []
+        }
+
+    cleaned_phone, phone_err = sanitize_phone(phone)
+    if phone_err:
+        return {
+            "success": False,
+            "error": phone_err,
+            "count": 0,
             "appointments": []
         }
 
@@ -1405,7 +1579,7 @@ def find_my_appointments(patient_name: str) -> dict:
             "patient_name": cleaned_name,
             "count": 0,
             "appointments": [],
-            "message": f"No booked appointments found for {cleaned_name}."
+            "message": NO_MATCH_APPT_MSG,
         }
 
     use_dates = has_date_column(APPOINTMENTS_FILE)
@@ -1414,11 +1588,14 @@ def find_my_appointments(patient_name: str) -> dict:
         reader = csv.DictReader(f)
         for row in reader:
             r_name = re.sub(r"\s+", " ", row.get("patient_name", "").strip())
+            r_phone = _normalize_phone_digits(row.get("phone", ""))
             r_status = row.get("status", "booked").strip().lower()
-            if r_name.lower() == cleaned_name.lower() and r_status == "booked":
+            # Old rows without a phone are never shown in chat; both name and phone must match.
+            if r_name.lower() == cleaned_name.lower() and r_phone and r_phone == cleaned_phone and r_status == "booked":
                 appt = {
                     "doctor": row.get("doctor", "").strip(),
                     "time": row.get("time", "").strip(),
+                    "phone_last4": r_phone[-4:],
                 }
                 if use_dates:
                     appt["date"] = row.get("date", "").strip()
@@ -1430,7 +1607,7 @@ def find_my_appointments(patient_name: str) -> dict:
             "patient_name": cleaned_name,
             "count": 0,
             "appointments": [],
-            "message": f"No booked appointments found for {cleaned_name}."
+            "message": NO_MATCH_APPT_MSG,
         }
 
     return {
@@ -1438,21 +1615,26 @@ def find_my_appointments(patient_name: str) -> dict:
         "patient_name": cleaned_name,
         "count": len(found),
         "appointments": found,
-        "message": f"Found {len(found)} booked appointment(s) for {cleaned_name}."
+        "message": f"Found {len(found)} booked appointment(s) for {cleaned_name} (phone ending in {cleaned_phone[-4:]})."
     }
 
-def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = None) -> dict:
-    """Cancel a previously booked appointment for a patient.
+def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = None, phone: str = "") -> dict:
+    """Cancel a previously booked appointment for a patient matching name and phone.
     
     Arguments:
     - patient_name: Patient's full name (must match the booked appointment).
     - doctor: Doctor's name (e.g. 'Dr. Imran Siddiqui').
     - time: Appointment time (e.g. '10:00 AM').
     - date: Appointment date if system uses dates (e.g. '2026-12-01' or 'tomorrow').
+    - phone: Patient's phone number used when booking.
     """
-    if not patient_name or not str(patient_name).strip():
-        return {"success": False, "error": "Patient name cannot be empty."}
-    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+    cleaned_name, name_err = sanitize_patient_name(patient_name)
+    if name_err:
+        return {"success": False, "error": name_err}
+
+    cleaned_phone, phone_err = sanitize_phone(phone)
+    if phone_err:
+        return {"success": False, "error": phone_err}
 
     canonical_doctor = normalize_doctor(doctor)
     if not canonical_doctor or canonical_doctor not in DOCTOR_NAMES:
@@ -1464,7 +1646,7 @@ def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = No
 
     ensure_status_column(APPOINTMENTS_FILE)
     if not os.path.exists(APPOINTMENTS_FILE) or os.path.getsize(APPOINTMENTS_FILE) == 0:
-        return {"success": False, "error": "No appointment records found."}
+        return {"success": False, "error": NO_MATCH_APPT_MSG}
 
     with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -1492,29 +1674,27 @@ def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = No
             if SLOT_MINUTES.get(canonical_time, 0) <= now_mins:
                 return {"success": False, "error": f"Cannot cancel an appointment at {canonical_time} on today ({resolved_date}) because that time has already passed."}
 
-    # Match row: name, doctor, time, (date), and status == "booked"
+    # Match row: name, phone, doctor, time, (date), and status == "booked"
     match_idx = None
     for idx, r in enumerate(rows):
         r_name = re.sub(r"\s+", " ", r.get("patient_name", "").strip()).lower()
+        r_phone = _normalize_phone_digits(r.get("phone", ""))
         r_doc = normalize_doctor(r.get("doctor", ""))
         r_time = normalize_time(r.get("time", ""))
         r_status = r.get("status", "booked").strip().lower()
 
         name_match = (r_name == cleaned_name.lower())
+        phone_match = bool(r_phone and r_phone == cleaned_phone)
         doc_match = (r_doc and canonical_doctor and r_doc.lower() == canonical_doctor.lower())
         time_match = (r_time and canonical_time and r_time.lower() == canonical_time.lower())
         date_match = (not use_dates or r.get("date", "").strip() == resolved_date)
 
-        if name_match and doc_match and time_match and date_match and r_status == "booked":
+        if name_match and phone_match and doc_match and time_match and date_match and r_status == "booked":
             match_idx = idx
             break
 
     if match_idx is None:
-        detail_str = f"for {cleaned_name} with {canonical_doctor} at {canonical_time}" + (f" on {resolved_date}" if use_dates else "")
-        return {
-            "success": False,
-            "error": f"No active booked appointment found {detail_str}. Please verify the patient name, doctor, and time."
-        }
+        return {"success": False, "error": NO_MATCH_APPT_MSG}
 
     # Update status to cancelled
     rows[match_idx]["status"] = "cancelled"
@@ -1538,6 +1718,7 @@ def cancel_appointment(patient_name: str, doctor: str, time: str, date: str = No
         "patient_name": cleaned_name,
         "doctor": canonical_doctor,
         "time": canonical_time,
+        "phone_last4": cleaned_phone[-4:],
     }
     if use_dates:
         res["date"] = resolved_date
@@ -1550,9 +1731,10 @@ def reschedule_appointment(
     new_time: str,
     old_date: str = None,
     new_date: str = None,
-    new_doctor: str = None
+    new_doctor: str = None,
+    phone: str = "",
 ) -> dict:
-    """Reschedule an existing booked appointment to a new date, time, or doctor.
+    """Reschedule an existing booked appointment matching name and phone to a new date, time, or doctor.
     
     Arguments:
     - patient_name: Patient's full name.
@@ -1562,10 +1744,15 @@ def reschedule_appointment(
     - old_date: Current appointment date (if system uses dates).
     - new_date: Desired new appointment date (defaults to old_date if omitted).
     - new_doctor: Desired new doctor's name (defaults to doctor if omitted).
+    - phone: Patient's phone number used when booking.
     """
-    if not patient_name or not str(patient_name).strip():
-        return {"success": False, "error": "Patient name cannot be empty."}
-    cleaned_name = re.sub(r"\s+", " ", str(patient_name).strip())
+    cleaned_name, name_err = sanitize_patient_name(patient_name)
+    if name_err:
+        return {"success": False, "error": name_err}
+
+    cleaned_phone, phone_err = sanitize_phone(phone)
+    if phone_err:
+        return {"success": False, "error": phone_err}
 
     canonical_old_doc = normalize_doctor(doctor)
     if not canonical_old_doc or canonical_old_doc not in DOCTOR_NAMES:
@@ -1581,7 +1768,7 @@ def reschedule_appointment(
 
     ensure_status_column(APPOINTMENTS_FILE)
     if not os.path.exists(APPOINTMENTS_FILE) or os.path.getsize(APPOINTMENTS_FILE) == 0:
-        return {"success": False, "error": "No appointment records found."}
+        return {"success": False, "error": NO_MATCH_APPT_MSG}
 
     with open(APPOINTMENTS_FILE, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -1643,29 +1830,27 @@ def reschedule_appointment(
             "nearest_free_slots": nearest
         }
 
-    # 1. Check old appointment exists and is booked
+    # 1. Check old appointment exists and is booked (requires BOTH name and phone to match)
     match_idx = None
     for idx, r in enumerate(rows):
         r_name = re.sub(r"\s+", " ", r.get("patient_name", "").strip()).lower()
+        r_phone = _normalize_phone_digits(r.get("phone", ""))
         r_doc = normalize_doctor(r.get("doctor", ""))
         r_time = normalize_time(r.get("time", ""))
         r_status = r.get("status", "booked").strip().lower()
 
         name_match = (r_name == cleaned_name.lower())
+        phone_match = bool(r_phone and r_phone == cleaned_phone)
         doc_match = (r_doc and canonical_old_doc and r_doc.lower() == canonical_old_doc.lower())
         time_match = (r_time and canonical_old_time and r_time.lower() == canonical_old_time.lower())
         date_match = (not use_dates or r.get("date", "").strip() == resolved_old_date)
 
-        if name_match and doc_match and time_match and date_match and r_status == "booked":
+        if name_match and phone_match and doc_match and time_match and date_match and r_status == "booked":
             match_idx = idx
             break
 
     if match_idx is None:
-        detail_str = f"for {cleaned_name} with {canonical_old_doc} at {canonical_old_time}" + (f" on {resolved_old_date}" if use_dates else "")
-        return {
-            "success": False,
-            "error": f"No active booked appointment found {detail_str}. Cannot reschedule a missing appointment."
-        }
+        return {"success": False, "error": NO_MATCH_APPT_MSG}
 
     # 2. Check new slot in timetable
     if not os.path.exists(SLOTS_FILE):
@@ -1747,7 +1932,8 @@ def reschedule_appointment(
         "doctor": canonical_new_doc,
         "time": canonical_new_time,
         "booked_at": booked_at,
-        "status": "booked"
+        "status": "booked",
+        "phone": cleaned_phone,
     }
     if use_dates:
         new_row["date"] = resolved_new_date
@@ -1775,6 +1961,7 @@ def reschedule_appointment(
         "rescheduled": True,
         "message": f"Appointment successfully rescheduled for {cleaned_name} from {canonical_old_doc} at {canonical_old_time}" + (f" on {resolved_old_date}" if use_dates else "") + f" to {canonical_new_doc} at {canonical_new_time}" + (f" on {resolved_new_date}" if use_dates else "") + ".",
         "patient_name": cleaned_name,
+        "phone_last4": cleaned_phone[-4:],
         "old_appointment": {
             "doctor": canonical_old_doc,
             "time": canonical_old_time,
@@ -1869,29 +2056,30 @@ RULES & POLICIES:
 
 5. CANCELLATIONS & RESCHEDULING:
 - Patients can view, cancel, or reschedule their appointments.
-- A patient can ONLY cancel or move an appointment that is under the name they gave.
+- Privacy verification: viewing, cancelling, or rescheduling an appointment ALWAYS requires BOTH the patient's full name AND the phone number they booked with. Never look up, confirm, or reveal any appointment without both.
 - Viewing appointments:
-  * If a patient asks to check or view their appointments, ask for their full name if not yet provided.
-  * Call find_my_appointments(patient_name=...).
-  * Show all found booked appointments clearly.
+  * If a patient asks to check or view their appointments, ask for BOTH their full name and phone number if either is not yet provided.
+  * Call find_my_appointments(patient_name=..., phone=...).
+  * Show all found booked appointments clearly (never repeat the full phone number; show at most the last 4 digits).
 - Cancellation process:
-  * Ask for the patient's name if not already provided.
-  * Call find_my_appointments(patient_name=...) first to view their bookings.
+  * Ask for the patient's full name and phone number if not already provided.
+  * Call find_my_appointments(patient_name=..., phone=...) first to view their bookings.
   * Show what was found.
   * If there is more than one booked appointment, ask the patient explicitly which one they want to cancel. NEVER guess which appointment.
-  * Only after the patient confirms which appointment, call cancel_appointment(patient_name=..., doctor=..., time=..., date=...).
+  * Only after the patient confirms which appointment, call cancel_appointment(patient_name=..., doctor=..., time=..., date=..., phone=...).
   * Provide a clear confirmation of the cancellation.
 - Rescheduling process:
-  * Ask for the patient's name if not already provided.
-  * Call find_my_appointments(patient_name=...) first to locate their booking.
+  * Ask for the patient's full name and phone number if not already provided.
+  * Call find_my_appointments(patient_name=..., phone=...) first to locate their booking.
   * Show what was found. If more than one, ask which one they want to reschedule.
   * Ask for the desired new date and time (and new doctor if they wish to change doctor).
-  * Call reschedule_appointment(patient_name=..., doctor=..., old_time=..., new_time=..., old_date=..., new_date=..., new_doctor=...).
+  * Call reschedule_appointment(patient_name=..., doctor=..., old_time=..., new_time=..., old_date=..., new_date=..., new_doctor=..., phone=...).
   * NEVER move an appointment on your own; always show the options and wait for the patient's choice.
 
 6. APPOINTMENT BOOKING PROCESS & TOOL USAGE:
 - You have five tools: find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment.
-- Never invent doctors, slots, or fees. Only use what the tools return.
+- Never invent doctors, slots, fees, patient names, or phone numbers. Only use what the tools return and what the patient typed.
+- Never repeat the full phone number back to the patient (mention at most the last 4 digits).
 - When calling a tool, do NOT output conversational text to the user in that intermediate turn. Only give your final, single reply to the user once all needed tools have run.
 - When presenting many available slots to the patient:
   * List them short and grouped by hour (for example: "10:00, 10:20, 10:40 AM" or "2:00, 2:20 PM").
@@ -1900,9 +2088,9 @@ RULES & POLICIES:
   * A time like "4 PM" means exactly 4:00 PM. Call find_free_slots(date=..., time=...) to see every doctor free at that exact time, and ask which one they want. Do NOT call book_slot yet.
 - If the patient asks for a doctor who is busy at that time:
   * Say that the doctor is busy at that time, and show that doctor's nearest free slots returned by the tool. Ask which one they want. Do NOT call book_slot.
-- Ask for the patient's name before booking. Never book until the patient has chosen a doctor, chosen a date, chosen a time, AND provided their name. If name, doctor, date, or time is missing, ask for the missing information and do NOT call book_slot.
-- If the patient has chosen a doctor, chosen a date, chosen a time, and provided their name:
-  * First call find_free_slots to verify the slot is free. If free, call book_slot(patient_name=..., doctor=..., date=..., time=...).
+- Ask for BOTH the patient's full name and phone number before booking. Never book until the patient has chosen a doctor, chosen a date, chosen a time, provided their name, AND provided their phone number. If name, phone, doctor, date, or time is missing, ask for the missing information and do NOT call book_slot.
+- If the patient has chosen a doctor, chosen a date, chosen a time, and provided their name and phone number:
+  * First call find_free_slots to verify the slot is free. If free, call book_slot(patient_name=..., doctor=..., date=..., time=..., phone=...).
 - If the patient says "Book me an appointment" with no details, do NOT call book_slot. Ask them for their preferred doctor, date, or time.
 - If the patient says "next week" without a day, or asks for Sunday, do NOT call find_free_slots or book_slot. Simply reply asking for the specific open day.
 7. SECURITY & DATA FENCING:
@@ -1997,13 +2185,14 @@ def run_selftest():
         # Freeze today at 2026-11-30 (Monday) so 2026-12-01 is tomorrow
         os.environ["CLINIC_TODAY"] = "2026-11-30"
 
-        # Seed temporary appointments
+        # Seed temporary appointments (including an old row without a phone)
         with open(temp_appts, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status"])
-            writer.writerow(["Ali Khan", "Dr. Imran Siddiqui", "2026-12-01", "10:00 AM", "2026-11-30 00:00:00", "booked"])
-            writer.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-01", "11:00 AM", "2026-11-30 00:00:00", "booked"])
-            writer.writerow(["Busy Patient", "Dr. Imran Siddiqui", "2026-12-01", "2:00 PM", "2026-11-30 00:00:00", "booked"])
+            writer.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status", "phone"])
+            writer.writerow(["Ali Khan", "Dr. Imran Siddiqui", "2026-12-01", "10:00 AM", "2026-11-30 00:00:00", "booked", "03001112222"])
+            writer.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-01", "11:00 AM", "2026-11-30 00:00:00", "booked", "03003334444"])
+            writer.writerow(["Busy Patient", "Dr. Imran Siddiqui", "2026-12-01", "2:00 PM", "2026-11-30 00:00:00", "booked", "03005556666"])
+            writer.writerow(["Old Patient", "Dr. Ayesha Khan", "2026-12-01", "3:00 PM", "2026-11-30 00:00:00", "booked", ""])
 
         with open(temp_blocked, mode="w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
@@ -2014,7 +2203,7 @@ def run_selftest():
         BLOCKED_SLOTS_FILE = temp_blocked
 
         # CHECK 1: cancel a booked appointment
-        res1 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01")
+        res1 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01", phone="03001112222")
         cancelled_verified = False
         with open(temp_appts, mode="r", encoding="utf-8") as f:
             for r in csv.DictReader(f):
@@ -2024,7 +2213,7 @@ def run_selftest():
         print(f"Check 1 - cancel a booked appointment: {'PASS' if c1_pass else 'FAIL'}")
 
         # CHECK 2: cancel with a wrong name (must fail)
-        res2 = cancel_appointment("Wrong Name", "Dr. Sana Malik", "11:00 AM", "2026-12-01")
+        res2 = cancel_appointment("Wrong Name", "Dr. Sana Malik", "11:00 AM", "2026-12-01", phone="03003334444")
         sara_still_booked = False
         with open(temp_appts, mode="r", encoding="utf-8") as f:
             for r in csv.DictReader(f):
@@ -2034,12 +2223,12 @@ def run_selftest():
         print(f"Check 2 - cancel with a wrong name (must fail): {'PASS' if c2_pass else 'FAIL'}")
 
         # CHECK 3: cancel the same one twice (the second must fail)
-        res3 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01")
+        res3 = cancel_appointment("Ali Khan", "Dr. Imran Siddiqui", "10:00 AM", "2026-12-01", phone="03001112222")
         c3_pass = (res3.get("success") is False)
         print(f"Check 3 - cancel the same one twice (the second must fail): {'PASS' if c3_pass else 'FAIL'}")
 
         # CHECK 4: reschedule to a free slot
-        res4 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:00 AM", "11:20 AM", "2026-12-01", "2026-12-01")
+        res4 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:00 AM", "11:20 AM", "2026-12-01", "2026-12-01", phone="03003334444")
         old_cancelled = False
         new_booked = False
         with open(temp_appts, mode="r", encoding="utf-8") as f:
@@ -2055,7 +2244,7 @@ def run_selftest():
         with open(temp_appts, mode="r", encoding="utf-8") as f:
             before_rows = list(csv.DictReader(f))
 
-        res5 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:20 AM", "2:00 PM", "2026-12-01", "2026-12-01", new_doctor="Dr. Imran Siddiqui")
+        res5 = reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:20 AM", "2:00 PM", "2026-12-01", "2026-12-01", new_doctor="Dr. Imran Siddiqui", phone="03003334444")
 
         with open(temp_appts, mode="r", encoding="utf-8") as f:
             after_rows = list(csv.DictReader(f))
@@ -2064,7 +2253,7 @@ def run_selftest():
         print(f"Check 5 - reschedule to a busy slot (must change nothing): {'PASS' if c5_pass else 'FAIL'}")
 
         # CHECK 6: reschedule a missing appointment (must fail)
-        res6 = reschedule_appointment("Ghost Patient", "Dr. Ayesha Khan", "10:00 AM", "11:00 AM", "2026-12-01", "2026-12-01")
+        res6 = reschedule_appointment("Ghost Patient", "Dr. Ayesha Khan", "10:00 AM", "11:00 AM", "2026-12-01", "2026-12-01", phone="03009998888")
         c6_pass = (res6.get("success") is False)
         print(f"Check 6 - reschedule a missing appointment (must fail): {'PASS' if c6_pass else 'FAIL'}")
 
@@ -2087,7 +2276,7 @@ def run_selftest():
         res8_find_time = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-01", time="12:00 PM")
         res8_find_day = find_free_slots(doctor="Dr. Ayesha Khan", date="2026-12-01")
         day_times = [s.get("time") for s in res8_find_day.get("free_slots", [])]
-        res8_book = book_slot(patient_name="Blocked Test", doctor="Dr. Ayesha Khan", date="2026-12-01", time="12:00 PM")
+        res8_book = book_slot(patient_name="Blocked Test", doctor="Dr. Ayesha Khan", date="2026-12-01", time="12:00 PM", phone="03007778888")
         c8_pass = (
             len(res8_find_time.get("free_slots", [])) == 0
             and "12:00 PM" not in day_times
@@ -2101,6 +2290,32 @@ def run_selftest():
         r9_with_yr = resolve_date("2 January 2027")
         c9_pass = (r9_no_yr == "2027-01-02" and r9_with_yr == "2027-01-02")
         print(f"Check 9 - year rollover for dates without year: {'PASS' if c9_pass else 'FAIL'}")
+
+        # CHECK 10: appointment privacy (name+phone required, uniform error, old rows hidden, no full phone)
+        os.environ["CLINIC_TODAY"] = "2026-11-30"
+        f_wrong_phone = find_my_appointments("Sara Ahmed", phone="03009999999")
+        f_wrong_name = find_my_appointments("No Such Person", phone="03009999999")
+        f_old_row = find_my_appointments("Old Patient", phone="03009999999")
+        f_right = find_my_appointments("Sara Ahmed", phone="03003334444")
+        c_wrong_phone = cancel_appointment("Sara Ahmed", "Dr. Sana Malik", "11:20 AM", "2026-12-01", phone="03009999999")
+        c_wrong_name = cancel_appointment("No Such Person", "Dr. Sana Malik", "11:20 AM", "2026-12-01", phone="03009999999")
+        b_no_phone = book_slot(patient_name="Test Patient", doctor="Dr. Ayesha Khan", date="2026-12-01", time="10:00 AM", phone="")
+        b_ok = book_slot(patient_name="New Patient", doctor="Dr. Ayesha Khan", date="2026-12-01", time="10:00 AM", phone="03008889999")
+        c10_pass = (
+            f_wrong_phone.get("count") == 0
+            and f_wrong_name.get("count") == 0
+            and f_old_row.get("count") == 0
+            and f_wrong_phone.get("message") == f_wrong_name.get("message") == f_old_row.get("message")
+            and "contact the clinic" in f_old_row.get("message", "").lower()
+            and f_right.get("count") == 1
+            and "03003334444" not in str(f_right)
+            and c_wrong_phone.get("error") == c_wrong_name.get("error")
+            and b_no_phone.get("success") is False
+            and b_ok.get("success") is True
+            and "03008889999" not in str(b_ok)
+            and b_ok.get("phone_last4") == "9999"
+        )
+        print(f"Check 10 - appointment privacy (name+phone, uniform reply, old rows hidden): {'PASS' if c10_pass else 'FAIL'}")
 
     finally:
         SLOTS_FILE = orig_slots
@@ -2136,16 +2351,16 @@ def handle_message(
 
     call_llm = llm_fn or call_gemini_with_retry
     config.system_instruction = get_system_instruction(get_clinic_now(), include_docs_tool=True)
-    stored_input = guards.redact_text(user_input) if guards.CONFIG.get("memory_keep_small", True) else user_input
     history.append(types.Content(
         role="user",
-        parts=[types.Part.from_text(text=stored_input)]
+        parts=[types.Part.from_text(text=user_input)]
     ))
 
     final_text = ""
     own_patient = ""
     mutating_succeeded = False
     lookup_ran = False
+    session_phones = guards.get_session_phones("S1", session_id)
     patient_msgs = [
         str(getattr(p, "text", "") or "")
         for m in history
@@ -2178,12 +2393,22 @@ def handle_message(
                         continue
                     fn_args["patient_name"] = typed_name
 
+                if fn_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                    typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
+                    if phone_err:
+                        result = guards.screen_tool_result("S1", session_id, {"success": False, "error": phone_err})
+                        tool_response_parts.append(
+                            types.Part.from_function_response(name=fn_name, response={"result": result})
+                        )
+                        continue
+                    fn_args["phone"] = typed_phone
+
                 confirmed = True
                 if fn_name in guards.NEEDS_YES:
                     if confirm_fn is not None:
-                        confirmed = bool(confirm_fn(fn_name, fn_args))
+                        confirmed = bool(confirm_fn(fn_name, mask_args_for_log(fn_args)))
                     else:
-                        print(f"\nAction: {fn_name} {fn_args}")
+                        print(f"\nAction: {fn_name} {mask_args_for_log(fn_args)}")
                         print("Patient, confirm? yes/no", flush=True)
                         ans = input("> ").strip().lower()
                         confirmed = ans in ("yes", "y", "haan", "ji")
@@ -2195,7 +2420,7 @@ def handle_message(
                     if fn_name == "search_clinic_docs":
                         print(f"Searching our clinic information: {fn_args.get('query', '')}")
                     result = tool_map[fn_name](**fn_args)
-                    if fn_name == "find_my_appointments":
+                    if fn_name == "find_my_appointments" and result.get("count", 0) > 0:
                         lookup_ran = True
                     if fn_name in guards.NEEDS_YES and isinstance(result, dict) and result.get("success") is True:
                         mutating_succeeded = True

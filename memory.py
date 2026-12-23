@@ -222,7 +222,12 @@ def clear_chat(chat_key: str) -> int:
         return 0
 
 
-def _sanitize_history_item(item: Any, session_key: str, keep_small: bool) -> tuple[Any, int, bool]:
+def _sanitize_history_item(
+    item: Any,
+    session_key: str,
+    keep_small: bool,
+    redact_user_text: bool = True,
+) -> tuple[Any, int, bool]:
     """Return (sanitized_item, char_len, starts_new_turn) without altering tool-call/result parts."""
     import guards
 
@@ -234,8 +239,10 @@ def _sanitize_history_item(item: Any, session_key: str, keep_small: bool) -> tup
         if keep_small and role == "user":
             if _is_urgent_flow(session_key, txt, False):
                 txt = "[urgent message not stored]"
-            else:
+            elif redact_user_text:
                 txt = guards.redact_text(txt)[:MAX_STORED_MESSAGE]
+            else:
+                txt = txt[:MAX_STORED_MESSAGE]
             out = dict(item)
             if "text" in out:
                 out["text"] = txt
@@ -267,8 +274,10 @@ def _sanitize_history_item(item: Any, session_key: str, keep_small: bool) -> tup
         if ptxt is not None:
             if _is_urgent_flow(session_key, ptxt, False):
                 safe_txt = "[urgent message not stored]"
-            else:
+            elif redact_user_text:
                 safe_txt = guards.redact_text(ptxt)[:MAX_STORED_MESSAGE]
+            else:
+                safe_txt = ptxt[:MAX_STORED_MESSAGE]
             if safe_txt != ptxt:
                 changed = True
             char_len += len(safe_txt)
@@ -287,11 +296,34 @@ def prepare_history(messages: list[Any], session_key: str = "") -> list[Any]:
     import guards
 
     keep_small = guards.CONFIG.get("memory_keep_small", True)
-    sanitized: list[tuple[Any, int, bool]] = [
-        _sanitize_history_item(m, session_key, keep_small) for m in messages
-    ]
     if not keep_small:
-        return [item for item, _, _ in sanitized]
+        return [_sanitize_history_item(m, session_key, False)[0] for m in messages]
+
+    # Determine whether the last message is an active in-progress user turn (ending in role=='user').
+    last_item = messages[-1]
+    last_role = last_item.get("role") if isinstance(last_item, dict) else getattr(last_item, "role", None)
+    mid_turn = (str(last_role or "").lower() == "user")
+
+    # First pass without redacting to identify turn boundaries.
+    raw_flags: list[bool] = []
+    for m in messages:
+        if isinstance(m, dict):
+            is_u = (str(m.get("role") or "user") == "user") and ("function_call" not in m and "function_response" not in m)
+        else:
+            pts = list(getattr(m, "parts", None) or [])
+            has_tool = any(getattr(p, "function_call", None) is not None or getattr(p, "function_response", None) is not None for p in pts)
+            is_u = (getattr(m, "role", "user") == "user") and not has_tool
+        raw_flags.append(is_u)
+
+    last_turn_start = 0
+    for idx, starts in enumerate(raw_flags):
+        if starts:
+            last_turn_start = idx
+
+    sanitized: list[tuple[Any, int, bool]] = []
+    for idx, m in enumerate(messages):
+        redact_this = not (mid_turn and idx >= last_turn_start)
+        sanitized.append(_sanitize_history_item(m, session_key, keep_small, redact_user_text=redact_this))
 
     # Group into whole turns so tool calls and their tool results are never split.
     turns: list[list[tuple[Any, int]]] = []

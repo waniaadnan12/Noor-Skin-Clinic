@@ -77,7 +77,7 @@ async def run_checks(state: dict, err_file) -> None:
 
             # 4. find_my_appointments for "Nobody Testname"
             state["step"] = "4. find_my_appointments (Nobody Testname)"
-            r4 = await session.call_tool("find_my_appointments", {"patient_name": "Nobody Testname"})
+            r4 = await session.call_tool("find_my_appointments", {"patient_name": "Nobody Testname", "phone": "03001112222"})
             print("\n4. find_my_appointments (Nobody Testname):", flush=True)
             print(f"   is_error={r4.is_error}", flush=True)
             print(f"   content={r4.content[0].text if r4.content else ''}", flush=True)
@@ -91,6 +91,7 @@ async def run_checks(state: dict, err_file) -> None:
                     "doctor": "Dr. Imran Siddiqui",
                     "date": "tomorrow",
                     "time": "10:00 AM",
+                    "phone": "03001112222",
                 },
             )
             print("\n5. cancel_appointment (Nobody Testname, Dr. Imran Siddiqui, tomorrow, 10:00 AM):", flush=True)

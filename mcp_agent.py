@@ -22,7 +22,9 @@ from agent import (
     get_clinic_now,
     get_system_instruction,
     guard_unconfirmed_mutation_reply,
+    mask_args_for_log,
     patient_typed_name,
+    resolve_session_phone,
 )
 
 MAX_TURNS_PER_MESSAGE = 5
@@ -91,9 +93,8 @@ def call_s3_turn(
     if not _scr["allowed"]:
         return _scr["reply"], None
 
-    stored_input = guards.redact_text(user_input) if guards.CONFIG.get("memory_keep_small", True) else user_input
     contents.append(
-        types.Content(role="user", parts=[types.Part.from_text(text=stored_input)])
+        types.Content(role="user", parts=[types.Part.from_text(text=user_input)])
     )
     prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
     fn = llm_fn or (lambda c, m, h, cfg: call_gemini_with_retry(c, m, h, cfg, max_retries=3))
@@ -158,6 +159,7 @@ async def run_chat() -> None:
 
                 mutating_succeeded = False
                 lookup_ran = False
+                session_phones = guards.get_session_phones("S3", "mcp-cli")
                 patient_msgs = [
                     str(getattr(p, "text", "") or "")
                     for m in contents
@@ -209,7 +211,7 @@ async def run_chat() -> None:
                     for fc in function_calls:
                         tool_name = fc.name
                         tool_args = dict(fc.args) if fc.args else {}
-                        print(f"[tool] {tool_name}({json.dumps(tool_args)})", flush=True)
+                        print(f"[tool] {tool_name}({json.dumps(mask_args_for_log(tool_args))})", flush=True)
                         if tool_name == "search_clinic_docs":
                             print(f"Searching our clinic information: {tool_args.get('query', '')}", flush=True)
 
@@ -225,11 +227,23 @@ async def run_chat() -> None:
                                 continue
                             tool_args["patient_name"] = typed_name
 
+                        if tool_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                            typed_phone, phone_err = resolve_session_phone(tool_args.get("phone"), patient_msgs, session_phones)
+                            if phone_err:
+                                tool_response_parts.append(
+                                    types.Part.from_function_response(
+                                        name=tool_name,
+                                        response={"error": phone_err},
+                                    )
+                                )
+                                continue
+                            tool_args["phone"] = typed_phone
+
                         confirmed = True
                         mcp_tool = tool_map.get(tool_name)
                         if mcp_tool is not None and not is_read_only_tool(mcp_tool):
                             print(
-                                f"Action: {tool_name} with {json.dumps(tool_args)}",
+                                f"Action: {tool_name} with {json.dumps(mask_args_for_log(tool_args))}",
                                 flush=True,
                             )
                             print("Patient, confirm? yes/no", flush=True)
@@ -270,7 +284,7 @@ async def run_chat() -> None:
                         result = await session.call_tool(tool_name, tool_args)
                         result_text = extract_tool_text(result)
                         print(
-                            f"[result] is_error={result.is_error} {result_text}",
+                            f"[result] is_error={result.is_error} {guards.redact_text(result_text)}",
                             flush=True,
                         )
 
@@ -283,8 +297,13 @@ async def run_chat() -> None:
                                     payload = {"result": payload}
                             except (json.JSONDecodeError, TypeError):
                                 payload = {"result": result_text}
-                        if tool_name == "find_my_appointments":
-                            lookup_ran = True
+                        if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                            found_ok = (not result.is_error) and isinstance(payload, dict) and bool(payload.get("success")) and (payload.get("count", 1) > 0)
+                            guards.record_lookup_result("S3:mcp-cli", found_ok)
+                            if tool_args.get("patient_name"):
+                                guards.record_lookup_result(f"name:{guards.normalize_text(tool_args['patient_name'])}", found_ok)
+                            if tool_name == "find_my_appointments" and found_ok:
+                                lookup_ran = True
                         if tool_name in guards.NEEDS_YES and isinstance(payload, dict) and payload.get("success") is True:
                             mutating_succeeded = True
                         payload = guards.screen_tool_result("S3", "mcp-cli", payload)

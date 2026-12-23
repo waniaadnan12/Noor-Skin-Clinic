@@ -88,7 +88,7 @@ def main() -> None:
         slack_bot.handle_slack_event(_make_event("EvA1", "C1", "200.1", "200.1", "U_A", "salam"), fake_say)
         time.sleep(1.0)
         slack_bot.handle_slack_event(
-            _make_event("EvA2", "C1", "200.2", "200.1", "U_A", "Dr. Sana Malik ke saath kal 11 baje, naam Test Patient"),
+            _make_event("EvA2", "C1", "200.2", "200.1", "U_A", "Dr. Sana Malik ke saath kal 11 baje, naam Test Patient, phone 03001234567"),
             fake_say,
         )
         time.sleep(1.0)
@@ -101,7 +101,7 @@ def main() -> None:
 
         print("=== Scenario (c): Thread B booking + 'no' ===")
         slack_bot.handle_slack_event(
-            _make_event("EvB1", "C1", "300.1", "300.1", "U_B", "Dr. Imran Siddiqui kal 10 baje book kar dein, naam Test Two"),
+            _make_event("EvB1", "C1", "300.1", "300.1", "U_B", "Dr. Imran Siddiqui kal 10 baje book kar dein, naam Test Two, phone 03007654321"),
             fake_say,
         )
         wait_for_post("300.1", 0, timeout_s=60.0)

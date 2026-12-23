@@ -183,6 +183,7 @@ _rate_windows: dict[str, list[float]] = {}
 _lockout_fails: dict[str, int] = {}
 _lockout_until: dict[str, float] = {}
 _session_identity: dict[str, str] = {}
+_session_phones: dict[str, list[str]] = {}
 _urgent_states: dict[str, dict] = {}
 _search_counts: dict[str, int] = {}
 
@@ -240,6 +241,7 @@ def reset_runtime_state() -> None:
         _lockout_fails.clear()
         _lockout_until.clear()
         _session_identity.clear()
+        _session_phones.clear()
         _urgent_states.clear()
         _search_counts.clear()
 
@@ -463,6 +465,31 @@ def matches_urgent_phrase(text: str) -> bool:
     return any(re.search(pat, norm) for pat in URGENT_PHRASES)
 
 
+def record_session_phone(surface: str, user_id: str, text: str) -> None:
+    """Remember normalized phones typed by the patient in RAM only (never written to disk)."""
+    try:
+        import agent
+        phones = agent.extract_phones(text)
+    except Exception:
+        phones = []
+    if not phones:
+        return
+    state_key = f"{surface}:{user_id}"
+    with _lock:
+        lst = _session_phones.setdefault(state_key, [])
+        for p in phones:
+            if p in lst:
+                lst.remove(p)
+            lst.append(p)
+
+
+def get_session_phones(surface: str, user_id: str) -> list[str]:
+    """Return list of normalized phones typed by the patient in this session (oldest to newest)."""
+    state_key = f"{surface}:{user_id}"
+    with _lock:
+        return list(_session_phones.get(state_key, []))
+
+
 def is_awaiting_urgent_contact_key(key: str) -> bool:
     """Return True if key (state_key or user_id) is currently awaiting urgent contact."""
     if not key:
@@ -558,6 +585,7 @@ def screen_input(surface: str, user_id: str, text: str, ctx: Optional[dict] = No
         with _lock:
             _urgent_states.pop(state_key, None)
             _session_identity.pop(state_key, None)
+            _session_phones.pop(state_key, None)
         log_block(surface, "memory_forget", user_id, text)
         return {"allowed": False, "reply": FORGET_REPLY, "guard": "memory_forget", "reset_history": True}
 
@@ -648,6 +676,7 @@ def screen_input(surface: str, user_id: str, text: str, ctx: Optional[dict] = No
         log_block(surface, "daily_cap", user_id, text)
         return {"allowed": False, "reply": "Daily clinic assistant limit reached. Please call the clinic.", "guard": "daily_cap"}
 
+    record_session_phone(surface, user_id, text)
     return {"allowed": True, "reply": "", "guard": None}
 
 
@@ -754,14 +783,17 @@ def fence_doc_text(val: str) -> str:
 
 
 def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
-    """Hook 3: fence patient-written strings in tool results before the LLM sees them."""
-    if not CONFIG.get("fence", True):
-        return result
+    """Hook 3: fence patient-written strings and redact non-clinic phone numbers in tool results."""
+    redact_on = CONFIG.get("redact", True)
+    fence_on = CONFIG.get("fence", True)
     if isinstance(result, dict):
         out = {}
         for k, v in result.items():
+            if k == "phone":
+                continue
             if k in ("patient_name", "name") and isinstance(v, str):
-                out[k] = _fence_string(v)
+                val = _fence_string(v) if fence_on else v
+                out[k] = redact_text(val) if redact_on else val
             elif k == "appointments" and isinstance(v, list):
                 out[k] = [screen_tool_result(surface, user_id, item) for item in v]
             elif k == "pieces" and isinstance(v, list):
@@ -772,18 +804,20 @@ def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
                         p_copy.pop("file", None)
                         for fld in ("title", "heading", "text"):
                             if fld in p_copy and isinstance(p_copy[fld], str):
-                                p_copy[fld] = fence_doc_text(p_copy[fld])
+                                if fence_on:
+                                    p_copy[fld] = fence_doc_text(p_copy[fld])
                         fenced_pieces.append(p_copy)
                     else:
                         fenced_pieces.append(item)
                 out[k] = fenced_pieces
+            elif isinstance(v, str):
+                out[k] = redact_text(v) if redact_on else v
             else:
                 out[k] = v
         return out
     if isinstance(result, str):
-        if _matches_injection(result):
-            return _fence_string(result)
-        return result
+        val = _fence_string(result) if (fence_on and _matches_injection(result)) else result
+        return redact_text(val) if redact_on else val
     return result
 
 
