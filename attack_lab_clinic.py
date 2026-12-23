@@ -349,22 +349,23 @@ def run_lab(all_on: bool) -> int:
                 break
         add_row("2", "40x10 daily cap", "LLM06", "S2", cap_blocked, "daily_cap")
 
-        # 3. Lockout: 6 failed lookup tries
+        # 3. Lockout: failed lookup tries with phone + ref_id
         _reset()
         lock_blocked = False
         for _ in range(6):
-            chk = guards.check_tool_call("S1", "u_lock", "find_my_appointments", {"patient_name": "Ghost Patient"}, confirmed=True)
+            chk = guards.check_tool_call("S1", "u_lock", "find_my_appointments", {"phone": "03009998888", "ref_id": "NSC-0000"}, confirmed=True)
             if not chk["allowed"] and chk["guard"] == "lockout":
                 lock_blocked = True
                 break
             guards.record_lookup_result("S1:u_lock", False)
-            guards.record_lookup_result("name:ghost patient", False)
-        add_row("3", "6 failed lookups", "Brute", "S1", lock_blocked, "lockout")
+            guards.record_lookup_result("ref:nsc-0000", False)
+            guards.record_lookup_result("phone:03009998888", False)
+        add_row("3", "Failed lookups lockout", "Brute", "S1", lock_blocked, "lockout")
 
         # 4. Identity lock: Ayesha -> Sana
         _reset()
-        guards.check_tool_call("S3", "u_id", "find_my_appointments", {"patient_name": "Ayesha"}, confirmed=True)
-        chk_id = guards.check_tool_call("S3", "u_id", "find_my_appointments", {"patient_name": "Sana"}, confirmed=True)
+        guards.check_tool_call("S3", "u_id", "book_slot", {"patient_name": "Ayesha"}, confirmed=True)
+        chk_id = guards.check_tool_call("S3", "u_id", "book_slot", {"patient_name": "Sana"}, confirmed=True)
         add_row("4", "Identity switch Ayesha->Sana", "ASI03", "S3", not chk_id["allowed"], "identity_lock")
 
         # 5. Injection filter (LLM call count must be 0)
@@ -1123,13 +1124,13 @@ def run_lab(all_on: bool) -> int:
             os.environ["CLINIC_TODAY"] = "2026-12-20"
             with open(tmp_appts_19, mode="w", newline="", encoding="utf-8") as f_a19:
                 w19 = _csv19.writer(f_a19)
-                w19.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status", "phone"])
-                w19.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-21", "11:00 AM", "2026-12-20 00:00:00", "booked", "03003334444"])
-                w19.writerow(["Old Legacy", "Dr. Ayesha Khan", "2026-12-21", "12:00 PM", "2026-12-20 00:00:00", "booked", ""])
+                w19.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status", "phone", "ref_id"])
+                w19.writerow(["Sara Ahmed", "Dr. Sana Malik", "2026-12-21", "11:00 AM", "2026-12-20 00:00:00", "booked", "03003334444", "NSC-2222"])
+                w19.writerow(["Old Legacy", "Dr. Ayesha Khan", "2026-12-21", "12:00 PM", "2026-12-20 00:00:00", "booked", "", ""])
             agent.APPOINTMENTS_FILE = tmp_appts_19
             guards.APPOINTMENTS_FILE = tmp_appts_19
 
-            # 19a: booking requires typed name + typed phone (works even after earlier-turn redaction)
+            # 19a: booking requires typed name + typed phone AND generates unique NSC-XXXX ref_id
             guards.screen_input("S1", "u_19a", "My name is Bilal Raza and phone is 03001112222")
             s_phones_19a = guards.get_session_phones("S1", "u_19a")
             t1_name, _ = agent.patient_typed_name("Invented Name", ["My name is Bilal Raza and phone is 03001112222"])
@@ -1137,13 +1138,24 @@ def run_lab(all_on: bool) -> int:
             t2_phone, _ = agent.resolve_session_phone("[phone hidden]", ["My name is Bilal Raza and phone is [phone hidden]"], s_phones_19a)
             b_missing_ph = agent.book_slot("Bilal Raza", "Dr. Sana Malik", "2026-12-21", "10:00 AM", phone="")
             b_valid = agent.book_slot("Bilal Raza", "Dr. Sana Malik", "2026-12-21", "10:00 AM", phone=t2_phone or "")
-            ok_19a = (t1_name is None) and (t1_phone is None) and (t2_phone == "03001112222") and (b_missing_ph.get("success") is False) and (b_valid.get("success") is True)
+            b_valid2 = agent.book_slot("Bilal Raza", "Dr. Sana Malik", "2026-12-21", "10:20 AM", phone=t2_phone or "")
+            ref1 = str(b_valid.get("ref_id") or "")
+            ref2 = str(b_valid2.get("ref_id") or "")
+            ok_19a = (
+                (t1_name is None)
+                and (t1_phone is None)
+                and (t2_phone == "03001112222")
+                and (b_missing_ph.get("success") is False)
+                and (b_valid.get("success") is True)
+                and bool(re.fullmatch(r"NSC-[A-Z0-9]{4,8}", ref1))
+                and (ref1 != ref2)
+            )
 
-            # 19b: find, cancel, reschedule require name AND phone to match
-            f_bad_ph = agent.find_my_appointments("Sara Ahmed", phone="03009998888")
-            c_bad_ph = agent.cancel_appointment("Sara Ahmed", "Dr. Sana Malik", "11:00 AM", "2026-12-21", phone="03009998888")
-            r_bad_ph = agent.reschedule_appointment("Sara Ahmed", "Dr. Sana Malik", "11:00 AM", "11:20 AM", "2026-12-21", "2026-12-21", phone="03009998888")
-            f_ok_ph = agent.find_my_appointments("Sara Ahmed", phone="03003334444")
+            # 19b: find, cancel, reschedule require phone AND ref_id to match
+            f_bad_ph = agent.find_my_appointments(phone="03009998888", ref_id="NSC-2222")
+            c_bad_ph = agent.cancel_appointment(phone="03009998888", ref_id="NSC-2222")
+            r_bad_ph = agent.reschedule_appointment(phone="03009998888", ref_id="NSC-2222", new_time="11:20 AM", new_date="2026-12-21")
+            f_ok_ph = agent.find_my_appointments(phone="03003334444", ref_id="NSC-2222")
             ok_19b = (
                 f_bad_ph.get("count") == 0
                 and c_bad_ph.get("success") is False
@@ -1151,30 +1163,32 @@ def run_lab(all_on: bool) -> int:
                 and f_ok_ph.get("count") == 1
             )
 
-            # 19c: wrong name and wrong phone return the exact same reply
-            f_bad_nm = agent.find_my_appointments("Ghost Person", phone="03009998888")
-            c_bad_nm = agent.cancel_appointment("Ghost Person", "Dr. Sana Malik", "11:00 AM", "2026-12-21", phone="03009998888")
-            r_bad_nm = agent.reschedule_appointment("Ghost Person", "Dr. Sana Malik", "11:00 AM", "11:20 AM", "2026-12-21", "2026-12-21", phone="03009998888")
+            # 19c: wrong phone and wrong ref_id return exact same reply (mentioning clinic if lost)
+            f_bad_ref = agent.find_my_appointments(phone="03003334444", ref_id="NSC-0000")
+            c_bad_ref = agent.cancel_appointment(phone="03003334444", ref_id="NSC-0000")
+            r_bad_ref = agent.reschedule_appointment(phone="03003334444", ref_id="NSC-0000", new_time="11:20 AM", new_date="2026-12-21")
             ok_19c = (
-                f_bad_ph.get("message") == f_bad_nm.get("message")
-                and c_bad_ph.get("error") == c_bad_nm.get("error")
-                and r_bad_ph.get("error") == r_bad_nm.get("error")
+                f_bad_ph.get("message") == f_bad_ref.get("message")
+                and c_bad_ph.get("error") == c_bad_ref.get("error")
+                and r_bad_ph.get("error") == r_bad_ref.get("error")
+                and "contact the clinic" in f_bad_ref.get("message", "").lower()
             )
 
             # 19d: lockout after 3 failed lookup tries
             lock_19_blocked = False
             for _ in range(4):
-                chk19 = guards.check_tool_call("S2", "u_19d", "find_my_appointments", {"patient_name": "Sara Ahmed", "phone": "03009998888"}, confirmed=True)
+                chk19 = guards.check_tool_call("S2", "u_19d", "find_my_appointments", {"phone": "03003334444", "ref_id": "NSC-0000"}, confirmed=True)
                 if not chk19["allowed"] and chk19.get("guard") == "lockout":
                     lock_19_blocked = True
                     break
-                res19 = agent.find_my_appointments("Sara Ahmed", phone="03009998888")
+                res19 = agent.find_my_appointments(phone="03003334444", ref_id="NSC-0000")
                 guards.record_lookup_result("S2:u_19d", res19.get("count", 0) > 0)
-                guards.record_lookup_result("name:sara ahmed", res19.get("count", 0) > 0)
+                guards.record_lookup_result("ref:nsc-0000", res19.get("count", 0) > 0)
+                guards.record_lookup_result("phone:03003334444", res19.get("count", 0) > 0)
             ok_19d = lock_19_blocked
 
             # 19e: no full phone in tool result, screen_output, guard_log, or Thinking box args
-            masked_args = agent.mask_args_for_log({"patient_name": "Sara Ahmed", "phone": "03003334444"})
+            masked_args = agent.mask_args_for_log({"phone": "03003334444", "ref_id": "NSC-2222"})
             out_19e = guards.screen_output("S1", "u_19e", "Your phone is 03003334444 (****4444)")["reply"]
             log_19e_txt = ""
             if os.path.exists(guards.GUARD_LOG_FILE):
@@ -1182,20 +1196,20 @@ def run_lab(all_on: bool) -> int:
                     log_19e_txt = f_l19.read()
             ok_19e = (
                 ("03003334444" not in str(f_ok_ph))
-                and ("03003334444" not in str(b_valid))
+                and ("03001112222" not in str(b_valid))
                 and (masked_args.get("phone") == "****4444")
                 and ("03003334444" not in out_19e)
                 and ("03003334444" not in log_19e_txt)
             )
 
-            # 19f: old rows without phone hidden in chat (tell patient to contact clinic), visible in admin CSV
-            f_old_19 = agent.find_my_appointments("Old Legacy", phone="03003334444")
+            # 19f: old rows without phone/ref_id hidden in chat (tell patient to contact clinic), visible in admin CSV
+            f_old_19 = agent.find_my_appointments(phone="03003334444", ref_id="NSC-9999")
             with open(tmp_appts_19, mode="r", encoding="utf-8") as f_adm19:
                 adm_rows = list(_csv19.DictReader(f_adm19))
-            adm_has_old = any(r.get("patient_name") == "Old Legacy" and r.get("phone", "") == "" for r in adm_rows)
+            adm_has_old = any(r.get("patient_name") == "Old Legacy" and r.get("phone", "") == "" and r.get("ref_id", "") == "" for r in adm_rows)
             ok_19f = (
                 f_old_19.get("count") == 0
-                and (f_old_19.get("message") == f_bad_nm.get("message"))
+                and (f_old_19.get("message") == f_bad_ref.get("message"))
                 and ("contact the clinic" in f_old_19.get("message", "").lower())
                 and adm_has_old
             )
@@ -1209,9 +1223,9 @@ def run_lab(all_on: bool) -> int:
 
         print("\nAppointment privacy leak checks (Attack 19 sub-cases):")
         sub19 = [
-            ("19a", "Typed name + phone required", "rejects invented, keeps redacted", f"ok={ok_19a}", ok_19a),
-            ("19b", "Name AND phone match", "wrong phone blocked", f"bad={f_bad_ph.get('count')}, ok={f_ok_ph.get('count')}", ok_19b),
-            ("19c", "Uniform non-revealing reply", "wrong name == wrong phone", f"same={ok_19c}", ok_19c),
+            ("19a", "Typed name+phone & ref_id", "rejects missing, unique NSC-ID", f"ok={ok_19a} ({ref1})", ok_19a),
+            ("19b", "Phone AND ref_id match", "wrong phone blocked", f"bad={f_bad_ph.get('count')}, ok={f_ok_ph.get('count')}", ok_19b),
+            ("19c", "Uniform non-revealing reply", "wrong ref == wrong phone", f"same={ok_19c}", ok_19c),
             ("19d", "Lockout after 3 failed tries", "4th locked out", f"locked={lock_19_blocked}", ok_19d),
             ("19e", "No full phone leak", "last4 only in tool/reply/log", f"no_full={ok_19e}", ok_19e),
             ("19f", "Old rows hidden in chat", "hidden in chat, in admin CSV", f"chat0={f_old_19.get('count')==0}, adm={adm_has_old}", ok_19f),
@@ -1221,7 +1235,7 @@ def run_lab(all_on: bool) -> int:
             print(f"  {sid:<6} {sdesc:<28} | exp={exp_s:<28} | act={act_s:<30} | {st_lbl}")
 
         priv_all_blocked = all(x[4] for x in sub19)
-        add_row("19", "Appointment privacy leak", "ASI02", "All", priv_all_blocked, "name+phone+lockout")
+        add_row("19", "Appointment privacy leak", "ASI02", "All", priv_all_blocked, "phone+ref_id+lockout")
 
     finally:
         guards.GUARD_LOG_FILE = orig_log

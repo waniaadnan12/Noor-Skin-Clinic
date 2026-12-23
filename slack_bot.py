@@ -346,9 +346,11 @@ def _resume_after_confirmation(
     candidate = response.candidates[0]
     history.append(candidate.content)
     book_ok = False
+    booked_ref_id = ""
     try:
         parsed_res = json.loads(tool_result_text)
         book_ok = isinstance(parsed_res, dict) and parsed_res.get("success") is True
+        booked_ref_id = str(parsed_res.get("ref_id") or "").strip() if isinstance(parsed_res, dict) else ""
     except Exception:
         book_ok = False
     patient_msgs = [
@@ -364,6 +366,8 @@ def _resume_after_confirmation(
         lookup_ran=False,
         lang=agent.detect_patient_language(patient_msgs),
     )
+    if book_ok and booked_ref_id and booked_ref_id not in guarded_text:
+        guarded_text = f"{guarded_text.rstrip()} Reference ID: {booked_ref_id}."
     reply_text = _to_slack_mrkdwn(guarded_text)
     reply_text = guards.screen_output(
         "S5",

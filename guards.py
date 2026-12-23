@@ -758,10 +758,18 @@ def check_tool_call(
                     }
                 _session_identity[sess_key] = norm_p
 
-        if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-            if is_locked_out(f"{surface}:{user_id}") or is_locked_out(f"name:{norm_p}"):
-                log_block(surface, "lockout", user_id, p_name)
-                return {"allowed": False, "reply": "Too many failed attempts. Please call the clinic.", "guard": "lockout"}
+    if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+        ref_val = str(args.get("ref_id") or "").strip()
+        phone_digits = re.sub(r"\D", "", str(args.get("phone") or ""))
+        locked = (
+            is_locked_out(f"{surface}:{user_id}")
+            or (bool(p_name) and is_locked_out(f"name:{normalize_text(p_name)}"))
+            or (bool(ref_val) and is_locked_out(f"ref:{normalize_text(ref_val)}"))
+            or (bool(phone_digits) and is_locked_out(f"phone:{phone_digits}"))
+        )
+        if locked:
+            log_block(surface, "lockout", user_id, p_name or ref_val or "lookup")
+            return {"allowed": False, "reply": "Too many failed attempts. Please call the clinic.", "guard": "lockout"}
 
     return {"allowed": True, "reply": "", "guard": None}
 

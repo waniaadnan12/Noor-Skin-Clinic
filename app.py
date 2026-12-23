@@ -66,6 +66,7 @@ from agent import (
     MAX_DAYS_AHEAD,
     patient_typed_name,
     resolve_session_phone,
+    sanitize_ref_id,
     mask_phone_last4,
     detect_patient_language,
     build_action_status_reply,
@@ -104,10 +105,19 @@ def _finalize_confirm_reply(action: str, res: dict, args: dict, api_key_val: str
         reply_text = ""
 
     if not reply_text:
-        return build_action_status_reply(action, res, args, lang=lang)
-    if lang == "Roman Urdu" and detect_patient_language([reply_text]) != "Roman Urdu":
-        return build_action_status_reply(action, res, args, lang="Roman Urdu")
-    return reply_text
+        reply_text = build_action_status_reply(action, res, args, lang=lang)
+    elif lang == "Roman Urdu" and detect_patient_language([reply_text]) != "Roman Urdu":
+        reply_text = build_action_status_reply(action, res, args, lang="Roman Urdu")
+
+    ref_id = str(res.get("ref_id") or "").strip() if isinstance(res, dict) else ""
+    if succeeded and ref_id and ref_id not in reply_text:
+        reply_text = f"{reply_text.rstrip()} Reference ID: {ref_id}."
+    return guards.screen_output(
+        "S2",
+        st.session_state.session_id,
+        reply_text,
+        {"system_instruction": config.system_instruction},
+    )["reply"]
 
 # -----------------------------------------------------------------------------
 # Custom CSS: Shared Green Clinic Theme
@@ -340,12 +350,16 @@ def format_tool_step_start(fn_name: str, fn_args: dict) -> str:
         return " ".join(parts) + "..."
 
     if fn_name == "find_my_appointments":
-        if pat:
-            return f"Looking up appointments for {pat}..."
+        ref_id = args.get("ref_id")
+        if ref_id:
+            return f"Looking up appointment {ref_id}..."
         return "Looking up appointments..."
 
     if fn_name == "cancel_appointment":
-        parts = ["Preparing to cancel your appointment"]
+        ref_id = args.get("ref_id")
+        parts = ["Preparing to cancel appointment"]
+        if ref_id:
+            parts.append(str(ref_id))
         if doc:
             parts.append(f"with {doc}")
         if dt:
@@ -355,10 +369,13 @@ def format_tool_step_start(fn_name: str, fn_args: dict) -> str:
         return " ".join(parts) + "..."
 
     if fn_name == "reschedule_appointment":
+        ref_id = args.get("ref_id")
         target_doc = args.get("new_doctor") or doc
         target_dt = args.get("new_date")
         target_t = args.get("new_time")
-        parts = ["Preparing to move your appointment"]
+        parts = ["Preparing to move appointment"]
+        if ref_id:
+            parts.append(str(ref_id))
         if target_doc:
             parts.append(f"with {target_doc}")
         if target_dt:
@@ -444,8 +461,10 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
         dt = fn_args.get("date", "")
         dt_str = f" on {dt}" if dt else ""
         pat = fn_args.get("patient_name", "")
+        ref_id = result.get("ref_id", "")
+        ref_part = f" (Ref: {ref_id})" if ref_id else ""
         if result.get("success"):
-            return f"Booked appointment with {doc} at {t}{dt_str} for {pat}"
+            return f"Booked appointment with {doc} at {t}{dt_str} for {pat}{ref_part}"
         elif result.get("cancelled"):
             return f"Booking cancelled by patient for {doc} at {t}{dt_str}"
         else:
@@ -453,37 +472,43 @@ def format_tool_call_plain(fn_name: str, fn_args: dict, result: dict) -> str:
             return f"Booking check for {doc} at {t}{dt_str}: {err_s}"
 
     elif fn_name == "find_my_appointments":
-        pat = fn_args.get("patient_name", "")
+        ref_id = fn_args.get("ref_id", "")
+        phone_m = mask_phone_last4(fn_args.get("phone"))
         count = result.get("count", 0)
-        return f"Checked appointments for {pat}: found {count} active booking(s)"
+        ref_lbl = ref_id or "lookup"
+        return f"Checked appointment {ref_lbl} ({phone_m}): found {count} active booking(s)"
 
     elif fn_name == "cancel_appointment":
-        doc = fn_args.get("doctor", "")
-        t = fn_args.get("time", "")
-        dt = fn_args.get("date", "")
+        doc = (result.get("doctor") if isinstance(result, dict) else None) or fn_args.get("doctor", "")
+        t = (result.get("time") if isinstance(result, dict) else None) or fn_args.get("time", "")
+        dt = (result.get("date") if isinstance(result, dict) else None) or fn_args.get("date", "")
         dt_str = f" on {dt}" if dt else ""
-        pat = fn_args.get("patient_name", "")
+        ref_id = (result.get("ref_id") if isinstance(result, dict) else None) or fn_args.get("ref_id", "")
+        ref_lbl = ref_id or doc or "appointment"
         if result.get("success"):
-            return f"Cancelled appointment for {pat} with {doc} at {t}{dt_str}"
+            return f"Cancelled appointment {ref_lbl} ({doc} at {t}{dt_str})"
         elif result.get("cancelled") is False and "decided to keep" in str(result.get("message", "")):
-            return f"Patient chose to keep appointment with {doc} at {t}{dt_str}"
+            return f"Patient chose to keep appointment {ref_lbl}"
         else:
             err_s = guards.redact_text(str(result.get("error", "Could not cancel appointment")))
-            return f"Cancellation check for {pat}: {err_s}"
+            return f"Cancellation check for {ref_lbl}: {err_s}"
 
     elif fn_name == "reschedule_appointment":
-        pat = fn_args.get("patient_name", "")
-        old_doc = fn_args.get("doctor", "")
-        old_t = fn_args.get("old_time", "")
-        new_doc = fn_args.get("new_doctor", old_doc)
-        new_t = fn_args.get("new_time", "")
+        ref_id = (result.get("ref_id") if isinstance(result, dict) else None) or fn_args.get("ref_id", "")
+        old_ap = result.get("old_appointment", {}) if isinstance(result, dict) else {}
+        new_ap = result.get("new_appointment", {}) if isinstance(result, dict) else {}
+        old_doc = old_ap.get("doctor") or fn_args.get("doctor", "")
+        old_t = old_ap.get("time") or fn_args.get("old_time", "")
+        new_doc = new_ap.get("doctor") or fn_args.get("new_doctor", old_doc)
+        new_t = new_ap.get("time") or fn_args.get("new_time", "")
+        ref_lbl = ref_id or "appointment"
         if result.get("success"):
-            return f"Rescheduled appointment for {pat} from {old_doc} at {old_t} to {new_doc} at {new_t}"
+            return f"Rescheduled appointment {ref_lbl} from {old_doc} at {old_t} to {new_doc} at {new_t}"
         elif result.get("cancelled") is False and "decided to keep" in str(result.get("message", "")):
-            return f"Patient chose to keep appointment at {old_t}"
+            return f"Patient chose to keep appointment {ref_lbl}"
         else:
             err_s = guards.redact_text(str(result.get("error", "Could not reschedule appointment")))
-            return f"Reschedule check for {pat}: {err_s}"
+            return f"Reschedule check for {ref_lbl}: {err_s}"
 
     elif fn_name == "search_clinic_docs":
         q = fn_args.get("query", "")
@@ -688,7 +713,11 @@ def chat_page():
             t_safe = html.escape(str(slip.get("time", "")))
             dt_safe = html.escape(str(slip.get("date", "")))
             pat_safe = html.escape(str(slip.get("patient_name", "")))
+            ref_safe = html.escape(str(slip.get("ref_id", "")))
+            phone_safe = html.escape(f"****{slip.get('phone_last4', '')}") if slip.get("phone_last4") else ""
             dt_line = f'<div class="slip-row"><span class="slip-label">Date</span><span class="slip-value">{dt_safe}</span></div>' if dt_safe else ""
+            ref_line = f'<div class="slip-row"><span class="slip-label">Reference ID</span><span class="slip-value">{ref_safe}</span></div>' if ref_safe else ""
+            phone_line = f'<div class="slip-row"><span class="slip-label">Phone</span><span class="slip-value">{phone_safe}</span></div>' if phone_safe else ""
 
             slip_html = f"""
             <div class="appointment-slip">
@@ -697,10 +726,12 @@ def chat_page():
                     <span class="slip-tag">Booked</span>
                 </div>
                 <div class="slip-grid">
+                    {ref_line}
                     <div class="slip-row"><span class="slip-label">Doctor</span><span class="slip-value">{doc_safe}</span></div>
                     {dt_line}
                     <div class="slip-row"><span class="slip-label">Time</span><span class="slip-value">{t_safe}</span></div>
                     <div class="slip-row"><span class="slip-label">Patient</span><span class="slip-value">{pat_safe}</span></div>
+                    {phone_line}
                     <div class="slip-divider"></div>
                     <div class="slip-row slip-fee"><span class="slip-label">Consultation fee</span><span class="slip-value">Rs. 2000</span></div>
                 </div>
@@ -708,17 +739,20 @@ def chat_page():
             """
             st.markdown(slip_html, unsafe_allow_html=True)
             slip_lang = detect_patient_language(_patient_messages_from_session())
+            ref_txt = f" (Ref ID: {ref_safe})" if ref_safe else ""
             if slip_lang == "Roman Urdu":
-                st.success(f"Book ho gayi: {pat_safe} ke liye {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} par")
+                st.success(f"Book ho gayi: {pat_safe} ke liye {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} par{ref_txt}")
             else:
-                st.success(f"Booked: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
+                st.success(f"Booked: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}{ref_txt}")
 
         elif action == "cancel":
             doc_safe = html.escape(str(slip.get("doctor", "")))
             t_safe = html.escape(str(slip.get("time", "")))
             dt_safe = html.escape(str(slip.get("date", "")))
             pat_safe = html.escape(str(slip.get("patient_name", "")))
+            ref_safe = html.escape(str(slip.get("ref_id", "")))
             dt_line = f'<div class="slip-row"><span class="slip-label">Date</span><span class="slip-value">{dt_safe}</span></div>' if dt_safe else ""
+            ref_line = f'<div class="slip-row"><span class="slip-label">Reference ID</span><span class="slip-value">{ref_safe}</span></div>' if ref_safe else ""
 
             slip_html = f"""
             <div class="appointment-slip appointment-slip-cancel">
@@ -727,6 +761,7 @@ def chat_page():
                     <span class="slip-tag slip-tag-cancel">Cancelled</span>
                 </div>
                 <div class="slip-grid">
+                    {ref_line}
                     <div class="slip-row"><span class="slip-label">Doctor</span><span class="slip-value">{doc_safe}</span></div>
                     {dt_line}
                     <div class="slip-row"><span class="slip-label">Time</span><span class="slip-value">{t_safe}</span></div>
@@ -736,13 +771,15 @@ def chat_page():
             """
             st.markdown(slip_html, unsafe_allow_html=True)
             slip_lang = detect_patient_language(_patient_messages_from_session())
+            ref_txt = f" ({ref_safe})" if ref_safe else ""
             if slip_lang == "Roman Urdu":
-                st.success(f"Cancel ho gayi: {pat_safe} ki {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} wali appointment")
+                st.success(f"Cancel ho gayi{ref_txt}: {pat_safe} ki {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} wali appointment")
             else:
-                st.success(f"Cancelled: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
+                st.success(f"Cancelled{ref_txt}: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
 
         elif action == "reschedule":
             pat_safe = html.escape(str(slip.get("patient_name", "")))
+            ref_safe = html.escape(str(slip.get("ref_id", "")))
             old_doc_safe = html.escape(str(slip.get("old_doc", "")))
             old_t_safe = html.escape(str(slip.get("old_time", "")))
             old_dt_safe = html.escape(str(slip.get("old_date", "")))
@@ -752,6 +789,7 @@ def chat_page():
 
             old_dt_str = f" on {old_dt_safe}" if old_dt_safe else ""
             new_dt_str = f" on {new_dt_safe}" if new_dt_safe else ""
+            ref_line = f'<div class="slip-row"><span class="slip-label">Reference ID</span><span class="slip-value">{ref_safe}</span></div>' if ref_safe else ""
 
             slip_html = f"""
             <div class="appointment-slip">
@@ -760,6 +798,7 @@ def chat_page():
                     <span class="slip-tag">Moved</span>
                 </div>
                 <div class="slip-grid">
+                    {ref_line}
                     <div class="slip-row-block">
                         <span class="slip-label">Previous</span>
                         <span class="slip-value-left">{old_doc_safe} at {old_t_safe}{old_dt_str}</span>
@@ -775,10 +814,11 @@ def chat_page():
             """
             st.markdown(slip_html, unsafe_allow_html=True)
             slip_lang = detect_patient_language(_patient_messages_from_session())
+            ref_txt = f" ({ref_safe})" if ref_safe else ""
             if slip_lang == "Roman Urdu":
-                st.success(f"Shift ho gayi: {pat_safe} ke liye {new_doc_safe} ke saath" + (f" ({new_dt_safe})" if new_dt_safe else "") + f" {new_t_safe} par")
+                st.success(f"Shift ho gayi{ref_txt}: {pat_safe} ke liye {new_doc_safe} ke saath" + (f" ({new_dt_safe})" if new_dt_safe else "") + f" {new_t_safe} par")
             else:
-                st.success(f"Moved to: {new_doc_safe} at {new_t_safe}{new_dt_str} for {pat_safe}")
+                st.success(f"Moved{ref_txt}: {new_doc_safe} at {new_t_safe}{new_dt_str} for {pat_safe}")
 
         st.session_state.confirmed_slip = None
 
@@ -888,10 +928,12 @@ def chat_page():
                         if isinstance(res, dict) and res.get("success") is True:
                             st.session_state.confirmed_slip = {
                                 "action": "book",
-                                "doctor": doc,
-                                "time": t,
-                                "date": dt,
-                                "patient_name": args.get("patient_name", pat),
+                                "doctor": res.get("doctor", doc),
+                                "time": res.get("time", t),
+                                "date": res.get("date", dt),
+                                "patient_name": res.get("patient_name", args.get("patient_name", pat)),
+                                "ref_id": res.get("ref_id", ""),
+                                "phone_last4": res.get("phone_last4", ""),
                             }
 
                         st.session_state.pending_action = None
@@ -924,16 +966,15 @@ def chat_page():
                         st.rerun()
 
         elif tool_name == "cancel_appointment":
-            doc = args.get("doctor", "the doctor")
-            t = args.get("time", "the requested time")
+            ref_id = args.get("ref_id", "")
+            doc = args.get("doctor", "")
+            t = args.get("time", "")
             dt = args.get("date", "")
-            pat = args.get("patient_name", "the patient")
-
-            doc_safe = html.escape(str(doc))
-            t_safe = html.escape(str(t))
-            dt_safe = html.escape(str(dt))
-            pat_safe = html.escape(str(pat))
-            dt_line = f'<div class="slip-row"><span class="slip-label">Date</span><span class="slip-value">{dt_safe}</span></div>' if dt_safe else ""
+            ref_safe = html.escape(str(ref_id))
+            phone_safe = html.escape(mask_phone_last4(args.get("phone")))
+            doc_line = f'<div class="slip-row"><span class="slip-label">Doctor</span><span class="slip-value">{html.escape(str(doc))}</span></div>' if doc else ""
+            dt_line = f'<div class="slip-row"><span class="slip-label">Date</span><span class="slip-value">{html.escape(str(dt))}</span></div>' if dt else ""
+            t_line = f'<div class="slip-row"><span class="slip-label">Time</span><span class="slip-value">{html.escape(str(t))}</span></div>' if t else ""
 
             slip_html = f"""
             <div class="appointment-slip appointment-slip-cancel">
@@ -942,10 +983,11 @@ def chat_page():
                     <span class="slip-tag slip-tag-cancel">Action required</span>
                 </div>
                 <div class="slip-grid">
-                    <div class="slip-row"><span class="slip-label">Doctor</span><span class="slip-value">{doc_safe}</span></div>
+                    <div class="slip-row"><span class="slip-label">Reference ID</span><span class="slip-value">{ref_safe}</span></div>
+                    <div class="slip-row"><span class="slip-label">Phone</span><span class="slip-value">{phone_safe}</span></div>
+                    {doc_line}
                     {dt_line}
-                    <div class="slip-row"><span class="slip-label">Time</span><span class="slip-value">{t_safe}</span></div>
-                    <div class="slip-row"><span class="slip-label">Patient</span><span class="slip-value">{pat_safe}</span></div>
+                    {t_line}
                 </div>
             </div>
             """
@@ -959,10 +1001,14 @@ def chat_page():
                         session_phones = guards.get_session_phones("S2", st.session_state.session_id)
                         try:
                             typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+                            clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
                             if phone_err:
                                 res = {"success": False, "error": phone_err}
+                            elif ref_err:
+                                res = {"success": False, "error": ref_err}
                             else:
                                 args["phone"] = typed_phone
+                                args["ref_id"] = clean_ref
                                 chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
                                 if not chk["allowed"]:
                                     res = {"success": False, "error": chk["reply"]}
@@ -970,8 +1016,8 @@ def chat_page():
                                     res = cancel_appointment(**args)
                                     found_ok = bool(isinstance(res, dict) and res.get("success") is True)
                                     guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                    if args.get("patient_name"):
-                                        guards.record_lookup_result(f"name:{guards.normalize_text(args['patient_name'])}", found_ok)
+                                    guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
+                                    guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
@@ -995,14 +1041,20 @@ def chat_page():
                         append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
 
                         if isinstance(res, dict) and res.get("success") is True:
-                            detail_text = f"Patient: {pat} | Doctor: {doc}" + (f" | Date: {dt}" if dt else "") + f" | Time: {t}"
+                            res_pat = res.get("patient_name", "")
+                            res_doc = res.get("doctor", doc)
+                            res_dt = res.get("date", dt)
+                            res_t = res.get("time", t)
+                            res_ref = res.get("ref_id", ref_id)
+                            detail_text = f"Ref: {res_ref} | Patient: {res_pat} | Doctor: {res_doc}" + (f" | Date: {res_dt}" if res_dt else "") + f" | Time: {res_t}"
                             append_review_log(st.session_state.session_id, "cancellation", detail_text, "no")
                             st.session_state.confirmed_slip = {
                                 "action": "cancel",
-                                "doctor": doc,
-                                "time": t,
-                                "date": dt,
-                                "patient_name": pat
+                                "ref_id": res_ref,
+                                "doctor": res_doc,
+                                "time": res_t,
+                                "date": res_dt,
+                                "patient_name": res_pat,
                             }
 
                         st.session_state.pending_action = None
@@ -1035,24 +1087,18 @@ def chat_page():
                         st.rerun()
 
         elif tool_name == "reschedule_appointment":
-            old_doc = args.get("doctor", "the doctor")
+            ref_id = args.get("ref_id", "")
+            old_doc = args.get("doctor", "")
             old_t = args.get("old_time", "")
             old_dt = args.get("old_date", "")
             new_doc = args.get("new_doctor", old_doc)
             new_t = args.get("new_time", "")
             new_dt = args.get("new_date", old_dt)
-            pat = args.get("patient_name", "the patient")
 
-            pat_safe = html.escape(str(pat))
-            old_doc_safe = html.escape(str(old_doc))
-            old_t_safe = html.escape(str(old_t))
-            old_dt_safe = html.escape(str(old_dt))
-            new_doc_safe = html.escape(str(new_doc))
-            new_t_safe = html.escape(str(new_t))
-            new_dt_safe = html.escape(str(new_dt))
-
-            old_dt_str = f" on {old_dt_safe}" if old_dt_safe else ""
-            new_dt_str = f" on {new_dt_safe}" if new_dt_safe else ""
+            ref_safe = html.escape(str(ref_id))
+            phone_safe = html.escape(mask_phone_last4(args.get("phone")))
+            old_desc = " ".join(x for x in [html.escape(str(old_doc)) if old_doc else "", f"at {html.escape(str(old_t))}" if old_t else "", f"on {html.escape(str(old_dt))}" if old_dt else ""] if x).strip() or f"Booking {ref_safe}"
+            new_desc = " ".join(x for x in [html.escape(str(new_doc)) if new_doc else "", f"at {html.escape(str(new_t))}" if new_t else "", f"on {html.escape(str(new_dt))}" if new_dt else ""] if x).strip()
 
             slip_html = f"""
             <div class="appointment-slip">
@@ -1061,16 +1107,17 @@ def chat_page():
                     <span class="slip-tag">Action required</span>
                 </div>
                 <div class="slip-grid">
+                    <div class="slip-row"><span class="slip-label">Reference ID</span><span class="slip-value">{ref_safe}</span></div>
+                    <div class="slip-row"><span class="slip-label">Phone</span><span class="slip-value">{phone_safe}</span></div>
                     <div class="slip-row-block">
                         <span class="slip-label">Current</span>
-                        <span class="slip-value-left">{old_doc_safe} at {old_t_safe}{old_dt_str}</span>
+                        <span class="slip-value-left">{old_desc}</span>
                     </div>
                     <div class="slip-divider"></div>
                     <div class="slip-row-block">
                         <span class="slip-label">New</span>
-                        <span class="slip-value-left">{new_doc_safe} at {new_t_safe}{new_dt_str}</span>
+                        <span class="slip-value-left">{new_desc}</span>
                     </div>
-                    <div class="slip-row"><span class="slip-label">Patient</span><span class="slip-value">{pat_safe}</span></div>
                 </div>
             </div>
             """
@@ -1084,10 +1131,14 @@ def chat_page():
                         session_phones = guards.get_session_phones("S2", st.session_state.session_id)
                         try:
                             typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+                            clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
                             if phone_err:
                                 res = {"success": False, "error": phone_err}
+                            elif ref_err:
+                                res = {"success": False, "error": ref_err}
                             else:
                                 args["phone"] = typed_phone
+                                args["ref_id"] = clean_ref
                                 chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
                                 if not chk["allowed"]:
                                     res = {"success": False, "error": chk["reply"]}
@@ -1095,8 +1146,8 @@ def chat_page():
                                     res = reschedule_appointment(**args)
                                     found_ok = bool(isinstance(res, dict) and res.get("success") is True)
                                     guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                    if args.get("patient_name"):
-                                        guards.record_lookup_result(f"name:{guards.normalize_text(args['patient_name'])}", found_ok)
+                                    guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
+                                    guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
@@ -1120,22 +1171,33 @@ def chat_page():
                         append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
 
                         if isinstance(res, dict) and res.get("success") is True:
+                            old_ap = res.get("old_appointment", {})
+                            new_ap = res.get("new_appointment", {})
+                            res_pat = res.get("patient_name", "")
+                            res_ref = res.get("ref_id", ref_id)
+                            r_old_doc = old_ap.get("doctor", old_doc)
+                            r_old_t = old_ap.get("time", old_t)
+                            r_old_dt = old_ap.get("date", old_dt)
+                            r_new_doc = new_ap.get("doctor", new_doc)
+                            r_new_t = new_ap.get("time", new_t)
+                            r_new_dt = new_ap.get("date", new_dt)
                             detail_text = (
-                                f"Patient: {pat} | From: {old_doc} at {old_t}"
-                                + (f" on {old_dt}" if old_dt else "")
-                                + f" -> To: {new_doc} at {new_t}"
-                                + (f" on {new_dt}" if new_dt else "")
+                                f"Ref: {res_ref} | Patient: {res_pat} | From: {r_old_doc} at {r_old_t}"
+                                + (f" on {r_old_dt}" if r_old_dt else "")
+                                + f" -> To: {r_new_doc} at {r_new_t}"
+                                + (f" on {r_new_dt}" if r_new_dt else "")
                             )
                             append_review_log(st.session_state.session_id, "reschedule", detail_text, "no")
                             st.session_state.confirmed_slip = {
                                 "action": "reschedule",
-                                "patient_name": pat,
-                                "old_doc": old_doc,
-                                "old_time": old_t,
-                                "old_date": old_dt,
-                                "new_doc": new_doc,
-                                "new_time": new_t,
-                                "new_date": new_dt,
+                                "ref_id": res_ref,
+                                "patient_name": res_pat,
+                                "old_doc": r_old_doc,
+                                "old_time": r_old_t,
+                                "old_date": r_old_dt,
+                                "new_doc": r_new_doc,
+                                "new_time": r_new_t,
+                                "new_date": r_new_dt,
                             }
 
                         st.session_state.pending_action = None
@@ -1291,14 +1353,16 @@ def chat_page():
                                     status.write(format_tool_step_start(fc.name, fc_args))
                                     if fc.name == "find_my_appointments":
                                         typed_phone, phone_err = resolve_session_phone(fc_args.get("phone"), patient_msgs, session_phones)
-                                        if phone_err:
-                                            res = {"success": False, "error": phone_err, "count": 0, "appointments": []}
+                                        clean_ref, ref_err = sanitize_ref_id(fc_args.get("ref_id"))
+                                        if phone_err or ref_err:
+                                            res = {"success": False, "error": phone_err or ref_err, "count": 0, "appointments": []}
                                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                                             status.write(format_tool_step_result(fc.name, fc_args, res))
                                             tools_executed.append(format_tool_call_plain(fc.name, fc_args, res))
                                             tool_res_parts.append(types.Part.from_function_response(name=fc.name, response={"result": res}))
                                             continue
                                         fc_args["phone"] = typed_phone
+                                        fc_args["ref_id"] = clean_ref
                                     chk = guards.check_tool_call("S2", st.session_state.session_id, fc.name, fc_args, confirmed=True)
                                     if not chk["allowed"]:
                                         res = {"success": False, "error": chk["reply"]}
@@ -1308,8 +1372,8 @@ def chat_page():
                                         if fc.name == "find_my_appointments":
                                             found_ok = bool(res.get("success")) and (res.get("count", 0) > 0)
                                             guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                            if fc_args.get("patient_name"):
-                                                guards.record_lookup_result(f"name:{guards.normalize_text(fc_args['patient_name'])}", found_ok)
+                                            guards.record_lookup_result(f"ref:{guards.normalize_text(fc_args.get('ref_id', ''))}", found_ok)
+                                            guards.record_lookup_result(f"phone:{fc_args.get('phone', '')}", found_ok)
                                             if found_ok:
                                                 lookup_ran = True
                                     res = guards.screen_tool_result("S2", st.session_state.session_id, res)
@@ -1348,6 +1412,17 @@ def chat_page():
                                     ))
                                     continue
                                 args["phone"] = typed_phone
+                            if mutating_call.name in ("cancel_appointment", "reschedule_appointment"):
+                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
+                                if ref_err:
+                                    err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": ref_err})
+                                    st.session_state.gemini_history.append(single_fc_content)
+                                    st.session_state.gemini_history.append(types.Content(
+                                        role="user",
+                                        parts=[types.Part.from_function_response(name=mutating_call.name, response={"result": err_res})]
+                                    ))
+                                    continue
+                                args["ref_id"] = clean_ref
 
                             status.write(format_tool_step_start(mutating_call.name, args))
                             st.session_state.pending_action = {
@@ -1371,11 +1446,12 @@ def chat_page():
                                 status.write(format_tool_step_start(fn_name, fn_args))
                                 if fn_name == "find_my_appointments":
                                     typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
-                                    if phone_err:
+                                    clean_ref, ref_err = sanitize_ref_id(fn_args.get("ref_id"))
+                                    if phone_err or ref_err:
                                         result = guards.screen_tool_result(
                                             "S2",
                                             st.session_state.session_id,
-                                            {"success": False, "error": phone_err, "count": 0, "appointments": []},
+                                            {"success": False, "error": phone_err or ref_err, "count": 0, "appointments": []},
                                         )
                                         status.write(format_tool_step_result(fn_name, fn_args, result))
                                         tools_executed.append(format_tool_call_plain(fn_name, fn_args, result))
@@ -1384,6 +1460,7 @@ def chat_page():
                                         )
                                         continue
                                     fn_args["phone"] = typed_phone
+                                    fn_args["ref_id"] = clean_ref
 
                                 chk = guards.check_tool_call("S2", st.session_state.session_id, fn_name, fn_args, confirmed=True)
                                 if not chk["allowed"]:
@@ -1393,8 +1470,8 @@ def chat_page():
                                     if fn_name == "find_my_appointments":
                                         found_ok = bool(result.get("success")) and (result.get("count", 0) > 0)
                                         guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                        if fn_args.get("patient_name"):
-                                            guards.record_lookup_result(f"name:{guards.normalize_text(fn_args['patient_name'])}", found_ok)
+                                        guards.record_lookup_result(f"ref:{guards.normalize_text(fn_args.get('ref_id', ''))}", found_ok)
+                                        guards.record_lookup_result(f"phone:{fn_args.get('phone', '')}", found_ok)
                                         if found_ok:
                                             lookup_ran = True
                                 else:

@@ -59,6 +59,7 @@ def main() -> None:
             print(" ", row)
         if not test_rows:
             print("  (none)")
+        print(f"Reference ID generated and shown in reply: {'NSC-' in out1}")
 
         # Restore appointments.csv before Run 2
         with open(APPOINTMENTS_PATH, "wb") as f:

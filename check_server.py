@@ -75,26 +75,26 @@ async def run_checks(state: dict, err_file) -> None:
             print(f"   is_error={r3.is_error}", flush=True)
             print(f"   content={r3.content[0].text if r3.content else ''}", flush=True)
 
-            # 4. find_my_appointments for "Nobody Testname"
-            state["step"] = "4. find_my_appointments (Nobody Testname)"
-            r4 = await session.call_tool("find_my_appointments", {"patient_name": "Nobody Testname", "phone": "03001112222"})
-            print("\n4. find_my_appointments (Nobody Testname):", flush=True)
+            # 4. find_my_appointments with unknown phone + ref_id
+            state["step"] = "4. find_my_appointments (NSC-0000)"
+            r4 = await session.call_tool("find_my_appointments", {"phone": "03001112222", "ref_id": "NSC-0000"})
+            print("\n4. find_my_appointments (03001112222, NSC-0000):", flush=True)
             print(f"   is_error={r4.is_error}", flush=True)
             print(f"   content={r4.content[0].text if r4.content else ''}", flush=True)
 
-            # 5. cancel_appointment with a made-up patient name (expect error, nothing changes)
-            state["step"] = "5. cancel_appointment (Nobody Testname)"
+            # 5. cancel_appointment with a made-up ref_id (expect error, nothing changes)
+            state["step"] = "5. cancel_appointment (NSC-0000)"
             r5 = await session.call_tool(
                 "cancel_appointment",
                 {
-                    "patient_name": "Nobody Testname",
+                    "phone": "03001112222",
+                    "ref_id": "NSC-0000",
                     "doctor": "Dr. Imran Siddiqui",
                     "date": "tomorrow",
                     "time": "10:00 AM",
-                    "phone": "03001112222",
                 },
             )
-            print("\n5. cancel_appointment (Nobody Testname, Dr. Imran Siddiqui, tomorrow, 10:00 AM):", flush=True)
+            print("\n5. cancel_appointment (03001112222, NSC-0000, Dr. Imran Siddiqui, tomorrow, 10:00 AM):", flush=True)
             print(f"   is_error={r5.is_error}", flush=True)
             print(f"   content={r5.content[0].text if r5.content else ''}", flush=True)
 

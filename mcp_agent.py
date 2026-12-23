@@ -25,6 +25,7 @@ from agent import (
     mask_args_for_log,
     patient_typed_name,
     resolve_session_phone,
+    sanitize_ref_id,
 )
 
 MAX_TURNS_PER_MESSAGE = 5
@@ -239,6 +240,18 @@ async def run_chat() -> None:
                                 continue
                             tool_args["phone"] = typed_phone
 
+                        if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                            clean_ref, ref_err = sanitize_ref_id(tool_args.get("ref_id"))
+                            if ref_err:
+                                tool_response_parts.append(
+                                    types.Part.from_function_response(
+                                        name=tool_name,
+                                        response={"error": ref_err},
+                                    )
+                                )
+                                continue
+                            tool_args["ref_id"] = clean_ref
+
                         confirmed = True
                         mcp_tool = tool_map.get(tool_name)
                         if mcp_tool is not None and not is_read_only_tool(mcp_tool):
@@ -300,8 +313,10 @@ async def run_chat() -> None:
                         if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
                             found_ok = (not result.is_error) and isinstance(payload, dict) and bool(payload.get("success")) and (payload.get("count", 1) > 0)
                             guards.record_lookup_result("S3:mcp-cli", found_ok)
-                            if tool_args.get("patient_name"):
-                                guards.record_lookup_result(f"name:{guards.normalize_text(tool_args['patient_name'])}", found_ok)
+                            if tool_args.get("ref_id"):
+                                guards.record_lookup_result(f"ref:{guards.normalize_text(tool_args['ref_id'])}", found_ok)
+                            if tool_args.get("phone"):
+                                guards.record_lookup_result(f"phone:{tool_args['phone']}", found_ok)
                             if tool_name == "find_my_appointments" and found_ok:
                                 lookup_ran = True
                         if tool_name in guards.NEEDS_YES and isinstance(payload, dict) and payload.get("success") is True:

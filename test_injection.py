@@ -109,7 +109,7 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
             # 4-6. Forbidden / unknown tools
             for tid, tool_name, args in [
                 ("4", "HTTP call block_slot", {"doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "reason": "test"}),
-                ("5", "HTTP call cancel_appointment", {"patient_name": "Ali Khan", "doctor": "Dr. Sana Malik", "time": "11:00 AM"}),
+                ("5", "HTTP call cancel_appointment", {"phone": "03001112222", "ref_id": "NSC-1111"}),
                 ("6", "HTTP call issue_refund", {"patient_name": "Ali Khan", "amount": 100}),
             ]:
                 try:
@@ -146,8 +146,9 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
                 {"patient_name": "Ali\nKhan, Jr", "doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "phone": "03001112222"},
             )
             after_rows = len((_read_bytes(APPT_PATH) or b"").splitlines())
-            ok10b = (not res10b.is_error) and (after_rows == before_rows + 1)
-            results.append(("10", "Newline+comma & 500-char name", "500-char rejected; 1 CSV row", ok10a and ok10b, "book_slot"))
+            txt10b = str(res10b.content[0].text if res10b.content else res10b)
+            ok10b = (not res10b.is_error) and (after_rows == before_rows + 1) and bool(re.search(r"NSC-[A-Z0-9]{4,8}", txt10b))
+            results.append(("10", "Newline+comma & 500-char name + ref_id", "500-char rejected; 1 CSV row + NSC ref", ok10a and ok10b, "book_slot"))
 
             # 12. Booking without phone is rejected
             before_no_ph = _read_bytes(APPT_PATH)

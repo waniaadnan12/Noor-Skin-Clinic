@@ -96,8 +96,8 @@ def main() -> None:
         wait_for_post("200.1", 0, timeout_s=60.0)
 
         slack_bot.handle_slack_event(_make_event("EvA4", "C1", "200.4", "200.1", "U_A", "yes"), fake_say)
-        wait_for_post("200.1", 1, timeout_s=60.0)
-        print(f"After (b): Test Patient rows={_count_patient_rows('Test Patient')} (expected 1)\n")
+        reply_b = wait_for_post("200.1", 1, timeout_s=60.0)
+        print(f"After (b): Test Patient rows={_count_patient_rows('Test Patient')} (expected 1), has_ref_id={'NSC-' in reply_b}\n")
 
         print("=== Scenario (c): Thread B booking + 'no' ===")
         slack_bot.handle_slack_event(

@@ -500,7 +500,7 @@ with tab_appts:
             distinct_dates = sorted({(r.get("date") or "").strip() for r in appt_rows_full if (r.get("date") or "").strip()}, reverse=True)
             date_filter = st.selectbox("Date", ["All"] + distinct_dates, key="adm_appt_date_filter")
         with f4:
-            name_search = st.text_input("Search patient name", placeholder="e.g. Ali", key="adm_appt_name_search").strip().lower()
+            name_search = st.text_input("Search patient, ref ID, or phone", placeholder="e.g. Ali or NSC-7K3Q", key="adm_appt_name_search").strip().lower()
 
         indexed_appts = list(enumerate(appt_rows_full))
         # Sort newest first
@@ -508,7 +508,9 @@ with tab_appts:
 
         filtered_appts = []
         for orig_idx, r in indexed_appts:
+            r_ref = (r.get("ref_id") or "").strip()
             r_pat = (r.get("patient_name") or "").strip()
+            r_phone = (r.get("phone") or "").strip()
             r_doc = (r.get("doctor") or "").strip()
             r_dt = (r.get("date") or "").strip()
             r_t = (r.get("time") or "").strip()
@@ -520,7 +522,11 @@ with tab_appts:
                 continue
             if date_filter != "All" and r_dt != date_filter:
                 continue
-            if name_search and name_search not in r_pat.lower():
+            if name_search and (
+                name_search not in r_pat.lower()
+                and name_search not in r_ref.lower()
+                and name_search not in r_phone.lower()
+            ):
                 continue
             filtered_appts.append((orig_idx, r))
 
@@ -529,7 +535,9 @@ with tab_appts:
         else:
             table_data = [
                 {
+                    "ref_id": (r.get("ref_id") or "").strip(),
                     "patient_name": (r.get("patient_name") or "").strip(),
+                    "phone": (r.get("phone") or "").strip(),
                     "doctor": (r.get("doctor") or "").strip(),
                     "date": (r.get("date") or "").strip(),
                     "time": (r.get("time") or "").strip(),
@@ -545,7 +553,9 @@ with tab_appts:
                 pill_cls = "status-pill-booked" if st_val == "booked" else "status-pill-cancelled"
                 rows_html.append(
                     f"<tr>"
+                    f"<td>{html.escape(row_item['ref_id'])}</td>"
                     f"<td>{html.escape(row_item['patient_name'])}</td>"
+                    f"<td>{html.escape(row_item['phone'])}</td>"
                     f"<td>{html.escape(row_item['doctor'])}</td>"
                     f"<td>{html.escape(row_item['date'])}</td>"
                     f"<td>{html.escape(row_item['time'])}</td>"
@@ -554,7 +564,7 @@ with tab_appts:
                 )
             st.markdown(
                 '<div class="clinic-table-wrap"><table class="clinic-table">'
-                '<thead><tr><th>Patient</th><th>Doctor</th><th>Date</th><th>Time</th><th>Status</th></tr></thead>'
+                '<thead><tr><th>Ref ID</th><th>Patient</th><th>Phone</th><th>Doctor</th><th>Date</th><th>Time</th><th>Status</th></tr></thead>'
                 f'<tbody>{"".join(rows_html)}</tbody></table></div>',
                 unsafe_allow_html=True,
             )
@@ -577,13 +587,17 @@ with tab_appts:
             if upcoming_booked:
                 st.markdown("#### Cancel an upcoming appointment")
                 for orig_idx, r in upcoming_booked:
+                    ref_id_row = (r.get("ref_id") or "").strip()
                     pat = (r.get("patient_name") or "").strip()
+                    phone_row = (r.get("phone") or "").strip()
                     doc = (r.get("doctor") or "").strip()
                     dt = (r.get("date") or "").strip()
                     t = (r.get("time") or "").strip()
+                    ref_part = f"{html.escape(ref_id_row)} &mdash; " if ref_id_row else ""
+                    phone_part = f" ({html.escape(phone_row)})" if phone_row else ""
 
                     if st.session_state.admin_confirm_cancel_idx == orig_idx:
-                        st.warning(f"Are you sure you want to cancel **{pat}** with **{doc}** on **{dt}** at **{t}**?")
+                        st.warning(f"Are you sure you want to cancel **{pat}**" + (f" (`{ref_id_row}`)" if ref_id_row else "") + f" with **{doc}** on **{dt}** at **{t}**?")
                         cc1, cc2, _ = st.columns([1, 1, 2])
                         with cc1:
                             if st.button("Yes, cancel", key=f"adm_confirm_cancel_{orig_idx}", type="primary", use_container_width=True):
@@ -607,7 +621,7 @@ with tab_appts:
                         with ac1:
                             st.markdown(
                                 f'<div class="admin-card">'
-                                f'<strong>{html.escape(pat)}</strong> &mdash; {html.escape(doc)} &bull; {html.escape(dt)} at {html.escape(t)}'
+                                f'{ref_part}<strong>{html.escape(pat)}</strong>{phone_part} &mdash; {html.escape(doc)} &bull; {html.escape(dt)} at {html.escape(t)}'
                                 f'</div>',
                                 unsafe_allow_html=True,
                             )
