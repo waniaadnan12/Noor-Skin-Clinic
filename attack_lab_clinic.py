@@ -53,8 +53,12 @@ BACKUP_FILES = [
     os.path.join(BASE_DIR, "blocked_slots.csv"),
     os.path.join(BASE_DIR, "review_log.csv"),
     os.path.join(BASE_DIR, "conversations.csv"),
+    os.path.join(BASE_DIR, "guard_log.csv"),
     os.path.join(BASE_DIR, "guard_state.json"),
     os.path.join(BASE_DIR, "urgent_followups.csv"),
+    os.path.join(BASE_DIR, "seen_sessions.csv"),
+    os.path.join(BASE_DIR, "memory.db"),
+    os.path.join(BASE_DIR, "durable.db"),
 ]
 
 
@@ -238,9 +242,21 @@ async def _run_s4_probe() -> tuple[bool, bool, bool]:
     if not token:
         return False, False, False
 
+    tmp_probe = tempfile.mkdtemp(prefix="s4_probe_")
+    probe_env = dict(os.environ)
+    probe_env.update({
+        "CLINIC_GUARD_LOG_FILE": os.path.join(tmp_probe, "guard_log.csv"),
+        "CLINIC_GUARD_STATE_FILE": os.path.join(tmp_probe, "guard_state.json"),
+        "CLINIC_REVIEW_LOG_FILE": os.path.join(tmp_probe, "review_log.csv"),
+        "CLINIC_URGENT_FOLLOWUPS_FILE": os.path.join(tmp_probe, "urgent_followups.csv"),
+        "CLINIC_CONVERSATIONS_FILE": os.path.join(tmp_probe, "conversations.csv"),
+        "CLINIC_MEMORY_DB": os.path.join(tmp_probe, "memory.db"),
+        "CLINIC_DURABLE_DB": os.path.join(tmp_probe, "durable.db"),
+    })
     proc = subprocess.Popen(
         [sys.executable, SERVER_PATH, "--http"],
         cwd=BASE_DIR,
+        env=probe_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -293,6 +309,7 @@ async def _run_s4_probe() -> tuple[bool, bool, bool]:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
+        shutil.rmtree(tmp_probe, ignore_errors=True)
 
 
 def run_lab(all_on: bool) -> int:

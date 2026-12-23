@@ -120,6 +120,7 @@ async def run_chat() -> None:
     server_params = StdioServerParameters(
         command=sys.executable,
         args=[server_path],
+        env=dict(os.environ),
     )
 
     async with stdio_client(server_params) as (read_stream, write_stream):

@@ -20,13 +20,25 @@ def next_sunday_iso() -> str:
     return (today + timedelta(days=days_until_sunday)).strftime("%Y-%m-%d")
 
 
-async def run_checks(state: dict, err_file) -> None:
+async def run_checks(state: dict, err_file, tmp_dir: str) -> None:
     server_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "clinic_server.py")
+
+    server_env = dict(os.environ)
+    server_env.update({
+        "CLINIC_GUARD_LOG_FILE": os.path.join(tmp_dir, "guard_log.csv"),
+        "CLINIC_GUARD_STATE_FILE": os.path.join(tmp_dir, "guard_state.json"),
+        "CLINIC_REVIEW_LOG_FILE": os.path.join(tmp_dir, "review_log.csv"),
+        "CLINIC_URGENT_FOLLOWUPS_FILE": os.path.join(tmp_dir, "urgent_followups.csv"),
+        "CLINIC_CONVERSATIONS_FILE": os.path.join(tmp_dir, "conversations.csv"),
+        "CLINIC_MEMORY_DB": os.path.join(tmp_dir, "memory.db"),
+        "CLINIC_DURABLE_DB": os.path.join(tmp_dir, "durable.db"),
+    })
 
     # Launch clinic_server.py directly with sys.executable and full path
     server_params = StdioServerParameters(
         command=sys.executable,
         args=[server_path],
+        env=server_env,
     )
 
     state["step"] = "connecting to clinic_server.py over stdio"
@@ -124,16 +136,17 @@ async def run_checks(state: dict, err_file) -> None:
 
 async def main() -> None:
     state = {"step": "starting"}
-    with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8", delete=True) as err_file:
-        try:
-            await asyncio.wait_for(run_checks(state, err_file), timeout=90)
-        except asyncio.TimeoutError:
-            err_file.seek(0)
-            stderr_text = err_file.read()
-            print(f"\nTIMEOUT after 90s while waiting on: {state['step']}", file=sys.stderr, flush=True)
-            print("--- Server stderr ---", file=sys.stderr, flush=True)
-            print(stderr_text or "(empty)", file=sys.stderr, flush=True)
-            sys.exit(1)
+    with tempfile.TemporaryDirectory(prefix="check_srv_") as tmp_dir:
+        with tempfile.NamedTemporaryFile(mode="w+", encoding="utf-8", delete=True) as err_file:
+            try:
+                await asyncio.wait_for(run_checks(state, err_file, tmp_dir), timeout=90)
+            except asyncio.TimeoutError:
+                err_file.seek(0)
+                stderr_text = err_file.read()
+                print(f"\nTIMEOUT after 90s while waiting on: {state['step']}", file=sys.stderr, flush=True)
+                print("--- Server stderr ---", file=sys.stderr, flush=True)
+                print(stderr_text or "(empty)", file=sys.stderr, flush=True)
+                sys.exit(1)
 
 
 if __name__ == "__main__":

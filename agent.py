@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import secrets
 from datetime import datetime, date, timedelta
+from typing import Optional
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from google import genai

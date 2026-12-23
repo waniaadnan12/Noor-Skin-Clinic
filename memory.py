@@ -19,7 +19,7 @@ MAX_STORED_MESSAGE = 500        # max characters stored per single chat message
 VERIFIED_PREFIXES = ("slack:",) # only verified identity prefixes may access long-term profiles
 
 DEFAULT_MEMORY_DB_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory.db")
-MEMORY_DB_FILE = DEFAULT_MEMORY_DB_FILE
+MEMORY_DB_FILE = os.environ.get("CLINIC_MEMORY_DB", "").strip() or DEFAULT_MEMORY_DB_FILE
 
 _db_lock = threading.Lock()
 
@@ -35,8 +35,15 @@ _ROMAN_URDU_WORDS = {
 }
 
 
+def _db_path() -> str:
+    if os.path.abspath(MEMORY_DB_FILE) != os.path.abspath(DEFAULT_MEMORY_DB_FILE):
+        return MEMORY_DB_FILE
+    env_db = os.environ.get("CLINIC_MEMORY_DB", "").strip()
+    return env_db or MEMORY_DB_FILE
+
+
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(MEMORY_DB_FILE, timeout=5.0)
+    conn = sqlite3.connect(_db_path(), timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute(
         """
@@ -71,11 +78,12 @@ def _connect() -> sqlite3.Connection:
 def reset_temp_db() -> None:
     """Reset temporary test DB only; never touch the real project memory.db."""
     try:
-        if os.path.abspath(MEMORY_DB_FILE) == os.path.abspath(DEFAULT_MEMORY_DB_FILE):
+        target = _db_path()
+        if os.path.abspath(target) == os.path.abspath(DEFAULT_MEMORY_DB_FILE):
             return
         with _db_lock:
             for suffix in ("", "-wal", "-shm"):
-                p = MEMORY_DB_FILE + suffix
+                p = target + suffix
                 if os.path.exists(p):
                     try:
                         os.remove(p)

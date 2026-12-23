@@ -12,12 +12,12 @@ from datetime import datetime
 from typing import Any, Optional
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-GUARD_LOG_FILE = os.path.join(BASE_DIR, "guard_log.csv")
-GUARD_STATE_FILE = os.path.join(BASE_DIR, "guard_state.json")
-REVIEW_LOG_FILE = os.path.join(BASE_DIR, "review_log.csv")
-APPOINTMENTS_FILE = os.path.join(BASE_DIR, "appointments.csv")
-URGENT_FOLLOWUPS_FILE = os.path.join(BASE_DIR, "urgent_followups.csv")
-CONVERSATIONS_FILE = os.path.join(BASE_DIR, "conversations.csv")
+GUARD_LOG_FILE = os.environ.get("CLINIC_GUARD_LOG_FILE") or os.path.join(BASE_DIR, "guard_log.csv")
+GUARD_STATE_FILE = os.environ.get("CLINIC_GUARD_STATE_FILE") or os.path.join(BASE_DIR, "guard_state.json")
+REVIEW_LOG_FILE = os.environ.get("CLINIC_REVIEW_LOG_FILE") or os.path.join(BASE_DIR, "review_log.csv")
+APPOINTMENTS_FILE = os.environ.get("CLINIC_APPOINTMENTS_FILE") or os.path.join(BASE_DIR, "appointments.csv")
+URGENT_FOLLOWUPS_FILE = os.environ.get("CLINIC_URGENT_FOLLOWUPS_FILE") or os.path.join(BASE_DIR, "urgent_followups.csv")
+CONVERSATIONS_FILE = os.environ.get("CLINIC_CONVERSATIONS_FILE") or os.path.join(BASE_DIR, "conversations.csv")
 
 # Guardrail thresholds
 RATE_LIMIT = 5          # max messages per 60 seconds per user/session

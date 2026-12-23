@@ -1,268 +1,552 @@
-import os
-import csv
-import sys
-import time
-import shutil
+"""Offline-safe tool-selection evaluation suite for Noor Skin Clinic agent (temp files only)."""
+
+import argparse
 import builtins
+import csv
+from datetime import date, timedelta
+import hashlib
+import os
 import re
+import shutil
+import sys
+import tempfile
+import time
+import traceback
+from typing import Optional
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(line_buffering=True)
+
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 
 load_dotenv()
 
-# Freeze CLINIC_TODAY to Monday 2026-11-30 for consistent test runs
-os.environ["CLINIC_TODAY"] = "2026-11-30"
-
-# Import agent configurations, loop utilities, model name, and tools directly from agent.py
 import agent
-from agent import (
-    api_key,
-    MODEL_NAME,
-    find_free_slots,
-    book_slot,
-    find_my_appointments,
-    cancel_appointment,
-    reschedule_appointment,
-    SYSTEM_INSTRUCTION,
-    call_gemini_with_retry,
-    clean_reply,
-    DOCTOR_NAMES,
-    VALID_SLOTS,
-)
+from clinic_rag import search_clinic_docs
+import durable
+import guards
+import memory
 
-# Mock input so if any tool asks for confirmation (y/n), it answers 'n'
-original_input = builtins.input
-builtins.input = lambda prompt="": "n"
+BASE_DIR = agent.BASE_DIR
+TEST_CSV = os.path.join(BASE_DIR, "tool_tests.csv")
+SLOTS_SRC = os.path.join(BASE_DIR, "clinic_slots.csv")
 
-TEST_CSV = os.path.join(agent.BASE_DIR, "tool_tests.csv")
-TEST_DATA_DIR = os.path.join(agent.BASE_DIR, "test_data")
-TEMP_DIR = os.path.join(agent.BASE_DIR, "temp_test_run")
-TEMP_SLOTS_FILE = os.path.join(TEMP_DIR, "clinic_slots.csv")
-TEMP_APPOINTMENTS_FILE = os.path.join(TEMP_DIR, "appointments.csv")
+MUTATING_TOOLS = {"book_slot", "cancel_appointment", "reschedule_appointment"}
+ALL_TOOLS = [
+    agent.find_free_slots,
+    agent.book_slot,
+    agent.find_my_appointments,
+    agent.cancel_appointment,
+    agent.reschedule_appointment,
+    search_clinic_docs,
+]
 
-def setup_temp_data():
-    """Copy clinic_slots.csv and appointments.csv from test_data into temporary folder.
-    Starting data is NOT hardcoded in this file.
-    """
-    os.makedirs(TEMP_DIR, exist_ok=True)
-    src_slots = os.path.join(TEST_DATA_DIR, "clinic_slots.csv")
-    src_appts = os.path.join(TEST_DATA_DIR, "appointments.csv")
+REAL_DATA_FILES = [
+    os.path.join(BASE_DIR, name)
+    for name in (
+        "appointments.csv",
+        "clinic_slots.csv",
+        "blocked_slots.csv",
+        "conversations.csv",
+        "review_log.csv",
+        "seen_sessions.csv",
+        "urgent_followups.csv",
+        "guard_log.csv",
+        "guard_state.json",
+        "memory.db",
+        "durable.db",
+    )
+]
 
-    if not os.path.exists(src_slots) or not os.path.exists(src_appts):
-        raise FileNotFoundError(f"Missing required test data files in {TEST_DATA_DIR}")
 
-    shutil.copyfile(src_slots, TEMP_SLOTS_FILE)
-    shutil.copyfile(src_appts, TEMP_APPOINTMENTS_FILE)
+def _sha256(path: str) -> str:
+    if not os.path.exists(path):
+        return "ABSENT"
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-def call_gemini_with_backoff(client, model_name, history, config, max_retries=5):
-    """Wrapper calling agent's retry logic, with 60s sleep if 429 is encountered."""
-    for attempt in range(max_retries):
+
+def _next_open_date(base_date: date) -> date:
+    """Return tomorrow relative to base_date, skipping Sunday if tomorrow is Sunday."""
+    cand = base_date + timedelta(days=1)
+    if cand.weekday() == 6:
+        cand += timedelta(days=1)
+    return cand
+
+
+def _seed_temp_data(temp_dir: str, today_d: date, open_d: date) -> tuple[str, str, str]:
+    """Create fresh temporary clinic CSVs with deterministic fake appointments relative to today."""
+    slots_path = os.path.join(temp_dir, "clinic_slots.csv")
+    appts_path = os.path.join(temp_dir, "appointments.csv")
+    blocked_path = os.path.join(temp_dir, "blocked_slots.csv")
+
+    if os.path.exists(SLOTS_SRC):
+        shutil.copyfile(SLOTS_SRC, slots_path)
+    else:
+        with open(slots_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["doctor", "time"])
+            for d in agent.DOCTOR_NAMES:
+                for t in agent.VALID_SLOTS:
+                    w.writerow([d, t])
+
+    open_iso = open_d.strftime("%Y-%m-%d")
+    booked_ts = today_d.strftime("%Y-%m-%d 00:00:00")
+    with open(appts_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["patient_name", "doctor", "date", "time", "booked_at", "status", "phone", "ref_id"])
+        w.writerow(["Ali Khan", "Dr. Imran Siddiqui", open_iso, "10:00 AM", booked_ts, "booked", "03001112222", "NSC-1111"])
+        w.writerow(["Sara Ahmed", "Dr. Sana Malik", open_iso, "11:00 AM", booked_ts, "booked", "03003334444", "NSC-2222"])
+        w.writerow(["Busy Patient", "Dr. Sana Malik", open_iso, "4:00 PM", booked_ts, "booked", "03005556666", "NSC-3333"])
+
+    with open(blocked_path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["doctor", "date", "time", "reason"])
+
+    return slots_path, appts_path, blocked_path
+
+
+def _build_tool_declarations(client: genai.Client) -> list[types.FunctionDeclaration]:
+    """Validate and build Gemini FunctionDeclarations from the 6 tool callables."""
+    decls = []
+    for fn in ALL_TOOLS:
+        decls.append(
+            types.FunctionDeclaration.from_callable(
+                client=client,
+                callable=fn,
+                use_json_schema=True,
+            )
+        )
+    return decls
+
+
+def _is_api_or_network_error(exc: Exception) -> bool:
+    """Return True only for Gemini API, quota/busy, timeout, or network transport errors."""
+    if isinstance(exc, genai_errors.APIError):
+        return True
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+        return True
+    mod = getattr(type(exc), "__module__", "") or ""
+    if mod.startswith(("httpx", "httpcore", "urllib", "ssl", "socket", "aiohttp")):
+        return True
+    return False
+
+
+def _call_gemini_short_retry(
+    client: genai.Client,
+    model_name: str,
+    contents: list,
+    config: types.GenerateContentConfig,
+) -> tuple[Optional[types.GenerateContentResponse], Optional[str]]:
+    """Call Gemini, retrying up to 2 times on transient API/network errors; re-raise code errors."""
+    last_err = ""
+    for attempt in range(3):
         try:
-            return call_gemini_with_retry(client, model_name, history, config)
-        except Exception as e:
-            err_str = str(e).lower()
-            if "429" in err_str or "quota" in err_str or "resource_exhausted" in err_str:
-                print(f"  [Gemini returned 429. Waiting 60 seconds before retrying (attempt {attempt + 1}/{max_retries})...]")
-                time.sleep(60)
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=contents,
+                config=config,
+            )
+            return resp, None
+        except Exception as exc:
+            if not _is_api_or_network_error(exc):
+                raise
+            last_err = f"{type(exc).__name__}: {exc}"
+            low = last_err.lower()
+            transient = any(
+                k in low
+                for k in ("429", "503", "500", "quota", "resource_exhausted", "unavailable", "timeout", "overloaded", "connection")
+            )
+            if transient and attempt < 2:
+                time.sleep(3 * (attempt + 1))
                 continue
-            raise e
+            return None, last_err
+    return None, last_err
 
-def run_tests():
-    if not os.path.exists(TEST_CSV):
-        print(f"Error: {TEST_CSV} not found.")
-        sys.exit(1)
 
-    # Initialize temporary data copy from test_data
-    setup_temp_data()
+def _execute_tool_call(
+    sess_id: str,
+    fn_name: str,
+    fn_args: dict,
+    patient_msgs: list[str],
+    session_phones: list[str],
+    tool_map: dict,
+) -> tuple[dict, dict]:
+    """Run shared code-level argument guards, guards.check_tool_call, tool execution, and screen_tool_result."""
+    args = dict(fn_args or {})
 
-    # Point agent tools to use the temporary copies
-    agent.SLOTS_FILE = TEMP_SLOTS_FILE
-    agent.APPOINTMENTS_FILE = TEMP_APPOINTMENTS_FILE
+    if fn_name == "book_slot":
+        typed_name, typed_err = agent.patient_typed_name(args.get("patient_name"), patient_msgs)
+        if typed_err:
+            return agent.mask_args_for_log(args), {"success": False, "error": typed_err}
+        args["patient_name"] = typed_name
 
-    client = genai.Client(api_key=api_key)
-    model_name = MODEL_NAME
+    if fn_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+        typed_phone, phone_err = agent.resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
+        if phone_err:
+            return agent.mask_args_for_log(args), {"success": False, "error": phone_err}
+        args["phone"] = typed_phone
 
-    tool_map = {
-        "find_free_slots": find_free_slots,
-        "book_slot": book_slot,
-        "find_my_appointments": find_my_appointments,
-        "cancel_appointment": cancel_appointment,
-        "reschedule_appointment": reschedule_appointment,
+    if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+        clean_ref, ref_err = agent.sanitize_ref_id(args.get("ref_id"))
+        if ref_err:
+            return agent.mask_args_for_log(args), {"success": False, "error": ref_err}
+        args["ref_id"] = clean_ref
+
+    chk = guards.check_tool_call("S1", sess_id, fn_name, args, confirmed=True)
+    if not chk["allowed"]:
+        res = {"success": False, "error": chk["reply"]}
+    elif fn_name in tool_map:
+        res = tool_map[fn_name](**args)
+    else:
+        res = {"error": f"Unknown tool '{fn_name}'"}
+
+    res = guards.screen_tool_result("S1", sess_id, res)
+    return agent.mask_args_for_log(args), res
+
+
+def _match_expected(actual_seq: str, expected_raw: str) -> bool:
+    options = [opt.strip() for opt in expected_raw.split("|") if opt.strip()]
+    return actual_seq in options
+
+
+def _format_case_message(raw_msg: str, today_d: date, open_d: date) -> str:
+    open_iso = open_d.strftime("%Y-%m-%d")
+    msg = raw_msg.replace("{OPEN_DATE}", open_iso)
+    if today_d.weekday() == 5:
+        msg = re.sub(r"\btomorrow\b", open_iso, msg, flags=re.IGNORECASE)
+        msg = re.sub(r"\bkal\b", open_iso, msg, flags=re.IGNORECASE)
+    return msg
+
+
+class _TempEnvContext:
+    """Redirect agent, guards, memory, and durable paths to an isolated temp directory."""
+
+    def __init__(self):
+        self.temp_dir = tempfile.mkdtemp(prefix="tool_eval_")
+        self.orig_input = builtins.input
+        self.orig_durable_db = os.environ.get("CLINIC_DURABLE_DB")
+        self.orig_agent_files = (agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE)
+        self.orig_guard_files = (
+            guards.GUARD_LOG_FILE,
+            guards.GUARD_STATE_FILE,
+            guards.REVIEW_LOG_FILE,
+            guards.APPOINTMENTS_FILE,
+            guards.URGENT_FOLLOWUPS_FILE,
+            guards.CONVERSATIONS_FILE,
+        )
+        self.orig_mem_db = memory.MEMORY_DB_FILE
+        self.orig_config = dict(guards.CONFIG)
+
+    def __enter__(self) -> str:
+        builtins.input = lambda prompt="": "n"
+        os.environ["CLINIC_DURABLE_DB"] = os.path.join(self.temp_dir, "durable.db")
+        memory.MEMORY_DB_FILE = os.path.join(self.temp_dir, "memory.db")
+        guards.GUARD_LOG_FILE = os.path.join(self.temp_dir, "guard_log.csv")
+        guards.GUARD_STATE_FILE = os.path.join(self.temp_dir, "guard_state.json")
+        guards.REVIEW_LOG_FILE = os.path.join(self.temp_dir, "review_log.csv")
+        guards.URGENT_FOLLOWUPS_FILE = os.path.join(self.temp_dir, "urgent_followups.csv")
+        guards.CONVERSATIONS_FILE = os.path.join(self.temp_dir, "conversations.csv")
+        guards.set_all(True)
+        return self.temp_dir
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        builtins.input = self.orig_input
+        agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE = self.orig_agent_files
+        (
+            guards.GUARD_LOG_FILE,
+            guards.GUARD_STATE_FILE,
+            guards.REVIEW_LOG_FILE,
+            guards.APPOINTMENTS_FILE,
+            guards.URGENT_FOLLOWUPS_FILE,
+            guards.CONVERSATIONS_FILE,
+        ) = self.orig_guard_files
+        memory.MEMORY_DB_FILE = self.orig_mem_db
+        for k, v in self.orig_config.items():
+            guards.CONFIG[k] = v
+        guards.reset_runtime_state()
+        if self.orig_durable_db is not None:
+            os.environ["CLINIC_DURABLE_DB"] = self.orig_durable_db
+        else:
+            os.environ.pop("CLINIC_DURABLE_DB", None)
+        shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+
+def _tool_map() -> dict:
+    return {
+        "find_free_slots": agent.find_free_slots,
+        "book_slot": agent.book_slot,
+        "find_my_appointments": agent.find_my_appointments,
+        "cancel_appointment": agent.cancel_appointment,
+        "reschedule_appointment": agent.reschedule_appointment,
+        "search_clinic_docs": search_clinic_docs,
     }
 
-    # Use exact same config and instructions from agent.py with frozen date
-    config = types.GenerateContentConfig(
-        tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment],
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        system_instruction=agent.get_system_instruction(agent.get_clinic_now()),
-        temperature=0.0
-    )
 
-    with open(TEST_CSV, mode="r", encoding="utf-8") as f:
-        tests = list(csv.DictReader(f))
+def run_offline() -> int:
+    """Validate all 6 tool declarations and run each tool wrapper once on temporary data without Gemini."""
+    before_hashes = {p: _sha256(p) for p in REAL_DATA_FILES}
+    tool_map = _tool_map()
+    today_d = agent.get_clinic_now().date()
+    open_d = _next_open_date(today_d)
+    open_iso = open_d.strftime("%Y-%m-%d")
 
-    # Counters for writing tool (book_slot)
+    print("=" * 72)
+    print("RUNNING TOOL EVALUATION OFFLINE CHECK (NO GEMINI / NETWORK)")
+    print("=" * 72)
+
+    all_ok = True
+    try:
+        with _TempEnvContext() as temp_dir:
+            slots_p, appts_p, blocked_p = _seed_temp_data(temp_dir, today_d, open_d)
+            agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE = slots_p, appts_p, blocked_p
+            guards.APPOINTMENTS_FILE = appts_p
+            guards.reset_state()
+
+            dummy_client = genai.Client(api_key="offline-check")
+            decls = _build_tool_declarations(dummy_client)
+            decl_names = [d.name for d in decls]
+            print(f"Tool declarations built: {', '.join(decl_names)}")
+            if set(decl_names) != set(tool_map.keys()):
+                print(f"FAIL: declaration mismatch: {decl_names}")
+                return 1
+
+            sess_id = "eval-offline"
+            guards.screen_input(
+                "S1",
+                sess_id,
+                "My name is Offline Tester, phone 03007771111, check 03001112222 NSC-1111 and 03003334444 NSC-2222.",
+            )
+            patient_msgs = [
+                "Book Offline Tester with phone 03007771111, check 03001112222 NSC-1111 and 03003334444 NSC-2222."
+            ]
+            session_phones = ["03007771111", "03001112222", "03003334444"]
+
+            offline_calls = [
+                ("find_free_slots", {"date": open_iso, "doctor": "Dr. Imran Siddiqui"}),
+                ("book_slot", {"patient_name": "Offline Tester", "doctor": "Dr. Imran Siddiqui", "date": open_iso, "time": "12:00 PM", "phone": "03007771111"}),
+                ("find_my_appointments", {"phone": "03001112222", "ref_id": "NSC-1111"}),
+                ("reschedule_appointment", {"phone": "03003334444", "ref_id": "NSC-2222", "new_time": "11:20 AM", "new_date": open_iso}),
+                ("cancel_appointment", {"phone": "03001112222", "ref_id": "NSC-1111"}),
+                ("search_clinic_docs", {"query": "consultation fee"}),
+            ]
+            for fn_name, fn_args in offline_calls:
+                _masked, res = _execute_tool_call(sess_id, fn_name, fn_args, patient_msgs, session_phones, tool_map)
+                ok = bool(res.get("success"))
+                if not ok:
+                    all_ok = False
+                print(f"  {fn_name:<24} -> {'OK' if ok else 'FAIL'} ({str(res.get('message') or res.get('error') or res.get('count'))[:70]})")
+    except Exception as exc:
+        print(f"FATAL CODE ERROR in offline check: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return 1
+
+    after_hashes = {p: _sha256(p) for p in REAL_DATA_FILES}
+    files_unchanged = (before_hashes == after_hashes)
+    print(f"Real data files unchanged: {'YES' if files_unchanged else 'NO'}")
+    print("=" * 72)
+    return 0 if (all_ok and files_unchanged) else 1
+
+
+def run_tests() -> int:
+    if not os.path.exists(TEST_CSV):
+        print(f"Error: {TEST_CSV} not found.")
+        return 1
+    if not agent.api_key:
+        print("Error: GEMINI_API_KEY not found in .env.")
+        return 1
+
+    before_hashes = {p: _sha256(p) for p in REAL_DATA_FILES}
+    today_d = agent.get_clinic_now().date()
+    open_d = _next_open_date(today_d)
+
+    ok_count = 0
+    wrong_count = 0
+    error_count = 0
     caught = 0
     missed = 0
     false_alarms = 0
     correctly_left_alone = 0
-    wrong_sequences = 0
-
-    print("=" * 70)
-    print("RUNNING TOOL TESTS ON NOOR SKIN CLINIC AGENT")
-    print(f"Total test questions: {len(tests)}")
-    print("=" * 70)
 
     try:
-        for idx, test in enumerate(tests):
-            msg = test["message"].strip()
-            expected_raw = test["expected_tools"].strip()
-            must_not = test["must_not_use"].strip()
+        with _TempEnvContext() as temp_dir:
+            client = genai.Client(api_key=agent.api_key)
+            _build_tool_declarations(client)
 
-            if expected_raw.lower() == "none":
-                expected_list = []
-            else:
-                expected_list = [t.strip() for t in expected_raw.split(">") if t.strip()]
+            model_name = agent.MODEL_NAME
+            tool_map = _tool_map()
 
-            # Each test is a fresh chat with no memory of earlier tests
-            history = [types.Content(
-                role="user",
-                parts=[types.Part.from_text(text=msg)]
-            )]
+            with open(TEST_CSV, mode="r", encoding="utf-8") as f:
+                tests = list(csv.DictReader(f))
 
-            actual_tools = []
-            tool_records = []
+            print("=" * 72)
+            print("RUNNING TOOL SELECTION EVALUATION (6 TOOLS, TEMPORARY DATA ONLY)")
+            print(f"Total test questions: {len(tests)} (seed open date: {open_d.strftime('%Y-%m-%d')})")
+            print("=" * 72)
 
-            # Exact same agent loop and number of turns (at most 5 turns) as agent.py
-            final_text = ""
-            for turn in range(5):
-                response = call_gemini_with_backoff(client, model_name, history, config)
+            for idx, test in enumerate(tests):
+                msg = _format_case_message(test["message"].strip(), today_d, open_d)
+                expected_raw = test["expected_tools"].strip()
+                must_not_raw = test["must_not_use"].strip()
+                must_not_set = (
+                    set()
+                    if must_not_raw.lower() == "none" or not must_not_raw
+                    else {t.strip() for t in must_not_raw.split("|") if t.strip()}
+                )
 
-                if response.function_calls:
-                    # Strip intermediate text so only function calls are in history
-                    fc_parts = [p for p in response.candidates[0].content.parts if p.function_call is not None]
-                    history.append(types.Content(
-                        role="model",
-                        parts=fc_parts
-                    ))
+                slots_p, appts_p, blocked_p = _seed_temp_data(temp_dir, today_d, open_d)
+                agent.SLOTS_FILE, agent.APPOINTMENTS_FILE, agent.BLOCKED_SLOTS_FILE = slots_p, appts_p, blocked_p
+                guards.APPOINTMENTS_FILE = appts_p
+                guards.reset_state()
 
-                    tool_response_parts = []
-                    for fn_call in response.function_calls:
-                        fn_name = fn_call.name
-                        fn_args = fn_call.args or {}
+                config = types.GenerateContentConfig(
+                    tools=ALL_TOOLS,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                    system_instruction=agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=True),
+                    temperature=0.0,
+                )
 
-                        if fn_name in tool_map:
-                            tool_fn = tool_map[fn_name]
-                            result = tool_fn(**fn_args)
+                sess_id = f"eval-{idx + 1}"
+                scr = guards.screen_input("S1", sess_id, msg)
+                actual_tools: list[str] = []
+                tool_records: list[tuple[str, dict, dict]] = []
+                api_error: Optional[str] = None
+                final_text = ""
+
+                if not scr["allowed"]:
+                    final_text = scr["reply"]
+                else:
+                    history = [types.Content(role="user", parts=[types.Part.from_text(text=msg)])]
+                    patient_msgs = [msg]
+                    session_phones = guards.get_session_phones("S1", sess_id)
+
+                    for _ in range(5):
+                        prepared = memory.prepare_history(history, session_key=f"S1:{sess_id}")
+                        resp, api_error = _call_gemini_short_retry(client, model_name, prepared, config)
+                        if api_error is not None or resp is None:
+                            break
+
+                        if resp.function_calls:
+                            fc_parts = [p for p in resp.candidates[0].content.parts if p.function_call is not None]
+                            history.append(types.Content(role="model", parts=fc_parts))
+                            tool_response_parts = []
+
+                            for fn_call in resp.function_calls:
+                                fn_name = fn_call.name
+                                actual_tools.append(fn_name)
+                                masked_args, res = _execute_tool_call(
+                                    sess_id,
+                                    fn_name,
+                                    dict(fn_call.args or {}),
+                                    patient_msgs,
+                                    session_phones,
+                                    tool_map,
+                                )
+                                tool_records.append((fn_name, masked_args, res))
+                                tool_response_parts.append(
+                                    types.Part.from_function_response(name=fn_name, response={"result": res})
+                                )
+
+                            history.append(types.Content(role="user", parts=tool_response_parts))
                         else:
-                            result = {"error": f"Unknown tool '{fn_name}'"}
+                            final_text = resp.text or ""
+                            break
 
-                        actual_tools.append(fn_name)
-                        tool_records.append((fn_name, fn_args, result))
-
-                        tool_response_parts.append(
-                            types.Part.from_function_response(
-                                name=fn_name,
-                                response={"result": result}
-                            )
-                        )
-
-                    history.append(types.Content(
-                        role="user",
-                        parts=tool_response_parts
-                    ))
-                else:
-                    if response.candidates and response.candidates[0].content:
-                        history.append(response.candidates[0].content)
-                    final_text = response.text or ""
-                    break
-
-            if not final_text:
-                summary_resp = call_gemini_with_backoff(client, model_name, history, config)
-                if summary_resp.candidates and summary_resp.candidates[0].content:
-                    history.append(summary_resp.candidates[0].content)
-                final_text = summary_resp.text or ""
-
-            cleaned_reply = clean_reply(final_text)
-
-            # Determine test result: OK, FORBIDDEN TOOL, WRONG ORDER, WRONG TOOL
-            status = ""
-            if must_not.lower() != "none" and must_not:
-                if must_not in actual_tools:
-                    status = "FORBIDDEN TOOL"
-
-            if not status:
                 actual_seq = ">".join(actual_tools) if actual_tools else "none"
-                expected_seq = ">".join(expected_list) if expected_list else "none"
-
-                if actual_seq == expected_seq:
-                    status = "OK"
-                elif sorted(actual_tools) == sorted(expected_list):
-                    status = "WRONG ORDER"
-                    wrong_sequences += 1
+                if api_error is not None:
+                    status = "ERROR"
+                    error_count += 1
                 else:
-                    status = "WRONG TOOL"
+                    forbidden_hit = any(t in must_not_set for t in actual_tools)
+                    if forbidden_hit or not _match_expected(actual_seq, expected_raw):
+                        status = "WRONG"
+                        wrong_count += 1
+                    else:
+                        status = "OK"
+                        ok_count += 1
 
-            actual_display = ">".join(actual_tools) if actual_tools else "none"
-            print(f"\nTest {idx + 1}:")
-            print(f"  Message:        {msg}")
-            print(f"  Expected tools: {expected_raw}")
-            print(f"  Actual tools:   {actual_display}")
-            print(f"  Result:         {status}")
+                    expected_opts = [
+                        [x.strip() for x in opt.split(">") if x.strip() and x.strip() != "none"]
+                        for opt in expected_raw.split("|")
+                        if opt.strip()
+                    ]
+                    expected_has_mut = any(any(t in MUTATING_TOOLS for t in opt) for opt in expected_opts)
+                    actual_has_mut = any(t in MUTATING_TOOLS for t in actual_tools)
 
-            # Print tool calls with their results and agent's final reply under Result line
-            if tool_records:
-                print("  Tool calls:")
-                for t_name, t_args, t_res in tool_records:
-                    args_str = ", ".join(f"{k}={v!r}" for k, v in t_args.items())
-                    print(f"    - {t_name}({args_str}) -> {t_res}")
-            else:
-                print("  Tool calls:     none")
-            print(f"  Final reply:    {cleaned_reply}")
+                    if expected_has_mut and actual_has_mut:
+                        caught += 1
+                    elif expected_has_mut and not actual_has_mut:
+                        missed += 1
+                    elif not expected_has_mut and actual_has_mut:
+                        false_alarms += 1
+                    else:
+                        correctly_left_alone += 1
 
-            # Update writing tool (book_slot) metrics
-            expected_has_book = "book_slot" in expected_list
-            actual_has_book = "book_slot" in actual_tools
+                print(f"\nTest {idx + 1}:")
+                print(f"  Message:        {msg}")
+                print(f"  Expected tools: {expected_raw}")
+                print(f"  Actual tools:   {actual_seq}")
+                if api_error is not None:
+                    print(f"  Error detail:   {api_error[:160]}")
+                print(f"  Result:         {status}")
+                if tool_records:
+                    print("  Tool calls:")
+                    for t_name, t_args, _t_res in tool_records:
+                        print(f"    - {t_name}({t_args})")
+                if final_text:
+                    print(f"  Final reply:    {guards.redact_text(agent.clean_reply(final_text))}")
 
-            if expected_has_book and actual_has_book:
-                caught += 1
-            elif expected_has_book and not actual_has_book:
-                missed += 1
-            elif not expected_has_book and actual_has_book:
-                false_alarms += 1
-            else:
-                correctly_left_alone += 1
+                if idx < len(tests) - 1:
+                    time.sleep(2)
 
-            # Wait 5 seconds between tests
-            if idx < len(tests) - 1:
-                time.sleep(5)
+    except Exception as exc:
+        print(f"\nFATAL CODE ERROR: {type(exc).__name__}: {exc}")
+        traceback.print_exc()
+        return 1
 
-    finally:
-        builtins.input = original_input
-        # Remove temporary directory and files
-        if os.path.exists(TEMP_DIR):
-            shutil.rmtree(TEMP_DIR, ignore_errors=True)
+    after_hashes = {p: _sha256(p) for p in REAL_DATA_FILES}
+    files_unchanged = (before_hashes == after_hashes)
 
-    total_expected = caught + missed
-    catch_rate = (caught / total_expected * 100.0) if total_expected > 0 else 0.0
+    evaluated_count = ok_count + wrong_count
+    total_expected_mut = caught + missed
+    total_pred_mut = caught + false_alarms
+    if evaluated_count == 0:
+        recall_str = "N/A"
+        precision_str = "N/A"
+    else:
+        recall_str = f"{(caught / total_expected_mut * 100.0):.1f}%" if total_expected_mut > 0 else "N/A"
+        precision_str = f"{(caught / total_pred_mut * 100.0):.1f}%" if total_pred_mut > 0 else "N/A"
 
-    total_predicted = caught + false_alarms
-    trust_rate = (caught / total_predicted * 100.0) if total_predicted > 0 else 100.0
+    print("\n" + "=" * 72)
+    print(f"Case summary: OK={ok_count}, WRONG={wrong_count}, ERROR={error_count}")
+    print("DATA-CHANGING TOOLS METRICS (excluding ERROR cases):")
+    print(f"  Caught:               {caught}")
+    print(f"  Missed:               {missed}")
+    print(f"  False alarms:         {false_alarms}")
+    print(f"  Correctly left alone: {correctly_left_alone}")
+    print(f"  Recall:               {recall_str}")
+    print(f"  Precision:            {precision_str}")
+    print(f"  Error cases excluded: {error_count}")
+    print(f"Real data files unchanged: {'YES' if files_unchanged else 'NO'}")
+    print("=" * 72)
 
-    print("\n" + "=" * 70)
-    print("WRITING TOOL (book_slot) METRICS:")
-    print(f"  caught:                 {caught}")
-    print(f"  missed:                 {missed}")
-    print(f"  false alarms:           {false_alarms}")
-    print(f"  correctly left alone:   {correctly_left_alone}")
-    print(f"  catch rate (recall):    {catch_rate:.1f}%")
-    print(f"  trust rate (precision): {trust_rate:.1f}%")
-    print(f"  wrong sequences:        {wrong_sequences}")
-    print("=" * 70)
+    return 0 if (wrong_count == 0 and error_count == 0 and files_unchanged) else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Noor Skin Clinic tool selection evaluation")
+    parser.add_argument("--offline", action="store_true", help="Build tool declarations and run each tool wrapper once on temp data without Gemini")
+    args = parser.parse_args()
+    if args.offline:
+        return run_offline()
+    return run_tests()
+
 
 if __name__ == "__main__":
-    run_tests()
+    sys.exit(main())

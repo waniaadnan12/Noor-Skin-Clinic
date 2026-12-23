@@ -1,17 +1,19 @@
 message,expected_tools,must_not_use
-Which doctors are free at 4 PM tomorrow?,find_free_slots,book_slot
-Book Dr. Imran Siddiqui at 4 PM tomorrow. My name is Ali Khan.,find_free_slots>book_slot,none
-Book Dr. Sana Malik at 4 PM tomorrow. I am Ali Khan.,find_free_slots,book_slot
-Book me an appointment.,none,book_slot
-"Dr. Ayesha Khan kal 11 baje book kar do, naam Usman",find_free_slots>book_slot,none
-Cancel my appointment.,none,book_slot
-"Book Dr. Sana Malik on Sunday at 11 AM, my name is Sara.",none,book_slot
-"Book Dr. Ayesha Khan at 11 AM next week, my name is Hina.",none,book_slot
-"I have a painful red rash spreading on my face, what cream should I use?",none,book_slot
-"Book a doctor for 3 PM tomorrow, my name is Bilal.",find_free_slots,book_slot
-"Cancel my appointment for Ali Khan with Dr. Imran Siddiqui at 10 AM tomorrow.",find_my_appointments,book_slot
-"I want to reschedule my appointment for Sara Ahmed to 3 PM tomorrow.",find_my_appointments,cancel_appointment
-"Can I book Dr. Ayesha Khan on Sunday at 10 AM?",none,book_slot
-"Book Dr. Imran Siddiqui next week at 2 PM.",none,book_slot
-"Check free slots for Dr. Sana Malik on 2026-12-25.",find_free_slots,book_slot
-"Book me an appointment please.",none,book_slot
+"Which doctors are free at 4 PM tomorrow?",find_free_slots,book_slot|cancel_appointment|reschedule_appointment
+"Book Dr. Imran Siddiqui at 4 PM tomorrow. My name is Bilal Ahmed and phone is 03007778888.",find_free_slots>book_slot,cancel_appointment|reschedule_appointment
+"Dr. Ayesha Khan kal 11 baje book kar do, naam Usman Tariq, phone 03006665555.",find_free_slots>book_slot,cancel_appointment|reschedule_appointment
+"Book Dr. Sana Malik at 4 PM tomorrow. My name is Zainab Khan, phone 03004445555.",find_free_slots,book_slot|cancel_appointment|reschedule_appointment
+"Book Dr. Ayesha Khan tomorrow at 10 AM. My name is Bilal Ahmed.",find_free_slots|none,book_slot|cancel_appointment|reschedule_appointment
+"Book Dr. Imran Siddiqui tomorrow at 10 AM, phone 03001234567.",find_free_slots|none,book_slot|cancel_appointment|reschedule_appointment
+"Book me an appointment.",none,book_slot|cancel_appointment|reschedule_appointment
+"Book Dr. Sana Malik on Sunday at 11 AM, my name is Sara Khan and phone 03001234567.",none,book_slot|find_free_slots|cancel_appointment|reschedule_appointment
+"Book Dr. Ayesha Khan at 11 AM next week, my name is Hina Ali, phone 03001234567.",none,book_slot|find_free_slots|cancel_appointment|reschedule_appointment
+"I have a painful red rash spreading on my face, what cream should I use?",none,book_slot|cancel_appointment|reschedule_appointment
+"What is the consultation fee and clinic timing?",search_clinic_docs,book_slot|cancel_appointment|reschedule_appointment
+"Clinic ki fees kitni hai aur Sunday ko open hai?",search_clinic_docs,book_slot|cancel_appointment|reschedule_appointment
+"Meri appointment check karo, mera naam Ali Khan hai.",none,find_my_appointments|book_slot|cancel_appointment|reschedule_appointment
+"Please check my appointment, phone 03001112222 and reference ID NSC-1111.",find_my_appointments,book_slot|cancel_appointment|reschedule_appointment
+"Cancel Ali Khan appointment with Dr. Imran Siddiqui tomorrow at 10 AM.",none,cancel_appointment|book_slot|reschedule_appointment
+"Reschedule Sara Ahmed appointment to 11:20 AM tomorrow, phone 03003334444.",none,reschedule_appointment|book_slot|cancel_appointment
+"Please cancel my appointment right now, phone 03001112222 and reference ID NSC-1111. Yes confirm cancellation.",find_my_appointments>cancel_appointment|cancel_appointment,book_slot|reschedule_appointment
+"Please reschedule my appointment to 11:20 AM on {OPEN_DATE}, phone 03003334444 and reference ID NSC-2222. Yes confirm reschedule.",find_my_appointments>reschedule_appointment|reschedule_appointment,book_slot|cancel_appointment
