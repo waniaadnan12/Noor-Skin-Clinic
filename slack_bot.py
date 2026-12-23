@@ -180,6 +180,16 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
 
     stored_user_text = guards.redact_text(combined_text) if guards.CONFIG.get("memory_keep_small", True) else combined_text
     history.append(types.Content(role="user", parts=[types.Part.from_text(text=stored_user_text)]))
+    prof = memory.get_profile(user_key)
+    extra_names = [prof["display_name"]] if prof and prof.get("display_name") else []
+    patient_msgs = [
+        str(getattr(p, "text", "") or "")
+        for m in history
+        if getattr(m, "role", None) == "user"
+        for p in (getattr(m, "parts", None) or [])
+        if getattr(p, "text", None) is not None
+    ]
+    lang = agent.detect_patient_language(patient_msgs)
 
     config = types.GenerateContentConfig(
         system_instruction=sys_inst,
@@ -200,7 +210,13 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
 
         fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
         if not fn_calls:
-            reply_text = _to_slack_mrkdwn(agent.clean_reply(response.text or ""))
+            guarded_text = agent.guard_unconfirmed_mutation_reply(
+                agent.clean_reply(response.text or ""),
+                mutating_succeeded=False,
+                lookup_ran=False,
+                lang=lang,
+            )
+            reply_text = _to_slack_mrkdwn(guarded_text)
             reply_text = guards.screen_output(
                 "S5",
                 user_id,
@@ -226,6 +242,18 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                 print(f"Searching our clinic information: {fn_args.get('query', '')}")
 
             if fn_name == "book_slot":
+                typed_name, typed_err = agent.patient_typed_name(
+                    fn_args.get("patient_name"),
+                    patient_msgs,
+                    extra_known_names=extra_names,
+                )
+                if typed_err:
+                    tool_responses.append(types.Part.from_function_response(
+                        name=fn_name,
+                        response={"error": typed_err},
+                    ))
+                    continue
+                fn_args["patient_name"] = typed_name
                 with _state_lock:
                     _pending_confirmations[thread_key] = {
                         "user_id": user_id,
@@ -302,7 +330,26 @@ def _resume_after_confirmation(
     )
     candidate = response.candidates[0]
     history.append(candidate.content)
-    reply_text = _to_slack_mrkdwn(agent.clean_reply(response.text or ""))
+    book_ok = False
+    try:
+        parsed_res = json.loads(tool_result_text)
+        book_ok = isinstance(parsed_res, dict) and parsed_res.get("success") is True
+    except Exception:
+        book_ok = False
+    patient_msgs = [
+        str(getattr(p, "text", "") or "")
+        for m in history
+        if getattr(m, "role", None) == "user"
+        for p in (getattr(m, "parts", None) or [])
+        if getattr(p, "text", None) is not None
+    ]
+    guarded_text = agent.guard_unconfirmed_mutation_reply(
+        agent.clean_reply(response.text or ""),
+        mutating_succeeded=book_ok,
+        lookup_ran=False,
+        lang=agent.detect_patient_language(patient_msgs),
+    )
+    reply_text = _to_slack_mrkdwn(guarded_text)
     reply_text = guards.screen_output(
         "S5",
         user_id or "slack",

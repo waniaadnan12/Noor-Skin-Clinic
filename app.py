@@ -64,10 +64,48 @@ from agent import (
     has_date_column,
     slots_have_status,
     MAX_DAYS_AHEAD,
+    patient_typed_name,
+    detect_patient_language,
+    build_action_status_reply,
+    guard_unconfirmed_mutation_reply,
 )
 
 MODEL_NAME = getattr(agent, "MODEL_NAME", "gemini-3.1-flash-lite")
 MUTATING_TOOLS = {"book_slot", "cancel_appointment", "reschedule_appointment"}
+
+
+def _patient_messages_from_session() -> list[str]:
+    return [m.get("content", "") for m in st.session_state.get("messages", []) if m.get("role") == "You"]
+
+
+def _finalize_confirm_reply(action: str, res: dict, args: dict, api_key_val: str, patient_msgs: list[str]) -> str:
+    """Return a localized reply after Confirm/Cancel button; never claim success if the tool failed."""
+    lang = detect_patient_language(patient_msgs)
+    succeeded = bool(isinstance(res, dict) and res.get("success") is True)
+    if not succeeded:
+        return build_action_status_reply(action, res, args, lang=lang)
+
+    client = genai.Client(api_key=api_key_val)
+    config = types.GenerateContentConfig(
+        tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True),
+        temperature=0.0,
+    )
+    try:
+        prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
+        final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
+        if final_resp.candidates and final_resp.candidates[0].content:
+            st.session_state.gemini_history.append(final_resp.candidates[0].content)
+        reply_text = clean_reply(final_resp.text or "")
+    except Exception:
+        reply_text = ""
+
+    if not reply_text:
+        return build_action_status_reply(action, res, args, lang=lang)
+    if lang == "Roman Urdu" and detect_patient_language([reply_text]) != "Roman Urdu":
+        return build_action_status_reply(action, res, args, lang="Roman Urdu")
+    return reply_text
 
 # -----------------------------------------------------------------------------
 # Custom CSS: Shared Green Clinic Theme
@@ -664,7 +702,11 @@ def chat_page():
             </div>
             """
             st.markdown(slip_html, unsafe_allow_html=True)
-            st.success(f"Booked: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
+            slip_lang = detect_patient_language(_patient_messages_from_session())
+            if slip_lang == "Roman Urdu":
+                st.success(f"Book ho gayi: {pat_safe} ke liye {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} par")
+            else:
+                st.success(f"Booked: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
 
         elif action == "cancel":
             doc_safe = html.escape(str(slip.get("doctor", "")))
@@ -688,7 +730,11 @@ def chat_page():
             </div>
             """
             st.markdown(slip_html, unsafe_allow_html=True)
-            st.success(f"Cancelled: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
+            slip_lang = detect_patient_language(_patient_messages_from_session())
+            if slip_lang == "Roman Urdu":
+                st.success(f"Cancel ho gayi: {pat_safe} ki {doc_safe}" + (f" ({dt_safe})" if dt_safe else "") + f" {t_safe} wali appointment")
+            else:
+                st.success(f"Cancelled: {doc_safe} at {t_safe}" + (f" on {dt_safe}" if dt_safe else "") + f" for {pat_safe}")
 
         elif action == "reschedule":
             pat_safe = html.escape(str(slip.get("patient_name", "")))
@@ -723,7 +769,11 @@ def chat_page():
             </div>
             """
             st.markdown(slip_html, unsafe_allow_html=True)
-            st.success(f"Moved to: {new_doc_safe} at {new_t_safe}{new_dt_str} for {pat_safe}")
+            slip_lang = detect_patient_language(_patient_messages_from_session())
+            if slip_lang == "Roman Urdu":
+                st.success(f"Shift ho gayi: {pat_safe} ke liye {new_doc_safe} ke saath" + (f" ({new_dt_safe})" if new_dt_safe else "") + f" {new_t_safe} par")
+            else:
+                st.success(f"Moved to: {new_doc_safe} at {new_t_safe}{new_dt_str} for {pat_safe}")
 
         st.session_state.confirmed_slip = None
 
@@ -789,12 +839,18 @@ def chat_page():
             with c1:
                 if st.button("Confirm booking", type="primary", use_container_width=True):
                     with st.spinner("Checking the diary..."):
+                        patient_msgs = _patient_messages_from_session()
                         try:
-                            chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
-                            if not chk["allowed"]:
-                                res = {"success": False, "error": chk["reply"]}
+                            typed_name, typed_err = patient_typed_name(args.get("patient_name"), patient_msgs)
+                            if typed_err:
+                                res = {"success": False, "error": typed_err}
                             else:
-                                res = book_slot(**args)
+                                args["patient_name"] = typed_name
+                                chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
+                                if not chk["allowed"]:
+                                    res = {"success": False, "error": chk["reply"]}
+                                else:
+                                    res = book_slot(**args)
                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
@@ -808,22 +864,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="book_slot", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = f"Your appointment with {doc} at {t} has been confirmed. Thank you for choosing Noor Skin Clinic."
+                        reply_text = _finalize_confirm_reply("book_slot", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -832,13 +873,13 @@ def chat_page():
                         })
                         append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
 
-                        if res.get("success"):
+                        if isinstance(res, dict) and res.get("success") is True:
                             st.session_state.confirmed_slip = {
                                 "action": "book",
                                 "doctor": doc,
                                 "time": t,
                                 "date": dt,
-                                "patient_name": pat
+                                "patient_name": args.get("patient_name", pat),
                             }
 
                         st.session_state.pending_action = None
@@ -847,6 +888,7 @@ def chat_page():
             with c2:
                 if st.button("Cancel", type="secondary", use_container_width=True):
                     with st.spinner("Checking the diary..."):
+                        patient_msgs = _patient_messages_from_session()
                         res = {"success": False, "cancelled": True, "message": "Patient cancelled the booking."}
                         tool_plain = format_tool_call_plain("book_slot", args, res)
                         pending["tools_so_far"].append(tool_plain)
@@ -857,22 +899,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="book_slot", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = "The booking has been cancelled as requested. Please let me know if you would like another time."
+                        reply_text = _finalize_confirm_reply("book_slot", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -916,8 +943,14 @@ def chat_page():
             with c1:
                 if st.button("Confirm cancellation", type="primary", use_container_width=True):
                     with st.spinner("Cancelling appointment..."):
+                        patient_msgs = _patient_messages_from_session()
                         try:
-                            res = cancel_appointment(**args)
+                            chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
+                            if not chk["allowed"]:
+                                res = {"success": False, "error": chk["reply"]}
+                            else:
+                                res = cancel_appointment(**args)
+                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
 
@@ -930,22 +963,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="cancel_appointment", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = f"Your appointment with {doc} has been cancelled. Feel free to book again anytime."
+                        reply_text = _finalize_confirm_reply("cancel_appointment", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -954,7 +972,7 @@ def chat_page():
                         })
                         append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
 
-                        if res.get("success"):
+                        if isinstance(res, dict) and res.get("success") is True:
                             detail_text = f"Patient: {pat} | Doctor: {doc}" + (f" | Date: {dt}" if dt else "") + f" | Time: {t}"
                             append_review_log(st.session_state.session_id, "cancellation", detail_text, "no")
                             st.session_state.confirmed_slip = {
@@ -971,6 +989,7 @@ def chat_page():
             with c2:
                 if st.button("Keep appointment", type="secondary", use_container_width=True):
                     with st.spinner("Keeping appointment..."):
+                        patient_msgs = _patient_messages_from_session()
                         res = {"success": False, "cancelled": False, "message": "Patient decided to keep the appointment."}
                         tool_plain = format_tool_call_plain("cancel_appointment", args, res)
                         pending["tools_so_far"].append(tool_plain)
@@ -981,22 +1000,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="cancel_appointment", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = "Your appointment remains scheduled. Let me know if you need any other assistance."
+                        reply_text = _finalize_confirm_reply("cancel_appointment", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -1054,8 +1058,14 @@ def chat_page():
             with c1:
                 if st.button("Confirm new time", type="primary", use_container_width=True):
                     with st.spinner("Rescheduling appointment..."):
+                        patient_msgs = _patient_messages_from_session()
                         try:
-                            res = reschedule_appointment(**args)
+                            chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
+                            if not chk["allowed"]:
+                                res = {"success": False, "error": chk["reply"]}
+                            else:
+                                res = reschedule_appointment(**args)
+                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                         except Exception as e:
                             res = {"success": False, "error": str(e)}
 
@@ -1068,22 +1078,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="reschedule_appointment", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = f"Your appointment has been successfully moved to {new_doc} at {new_t}{new_dt_str}."
+                        reply_text = _finalize_confirm_reply("reschedule_appointment", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -1092,7 +1087,7 @@ def chat_page():
                         })
                         append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
 
-                        if res.get("success"):
+                        if isinstance(res, dict) and res.get("success") is True:
                             detail_text = (
                                 f"Patient: {pat} | From: {old_doc} at {old_t}"
                                 + (f" on {old_dt}" if old_dt else "")
@@ -1117,6 +1112,7 @@ def chat_page():
             with c2:
                 if st.button("Keep current time", type="secondary", use_container_width=True):
                     with st.spinner("Keeping current appointment..."):
+                        patient_msgs = _patient_messages_from_session()
                         res = {"success": False, "cancelled": False, "message": "Patient decided to keep the current appointment time."}
                         tool_plain = format_tool_call_plain("reschedule_appointment", args, res)
                         pending["tools_so_far"].append(tool_plain)
@@ -1127,22 +1123,7 @@ def chat_page():
                             parts=[types.Part.from_function_response(name="reschedule_appointment", response={"result": res})]
                         ))
 
-                        client = genai.Client(api_key=api_key)
-                        config = types.GenerateContentConfig(
-                            tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
-                            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                            system_instruction=get_system_instruction(get_clinic_now()),
-                            temperature=0.0
-                        )
-
-                        try:
-                            prepared_hist = memory.prepare_history(st.session_state.gemini_history, session_key=f"S2:{st.session_state.session_id}")
-                            final_resp = call_gemini_with_retry(client, MODEL_NAME, prepared_hist, config)
-                            if final_resp.candidates and final_resp.candidates[0].content:
-                                st.session_state.gemini_history.append(final_resp.candidates[0].content)
-                            reply_text = clean_reply(final_resp.text or "")
-                        except Exception:
-                            reply_text = "Your appointment remains at its original time. Let me know if you need any other help."
+                        reply_text = _finalize_confirm_reply("reschedule_appointment", res, args, api_key, patient_msgs)
 
                         st.session_state.messages.append({
                             "role": "Agent",
@@ -1242,14 +1223,14 @@ def chat_page():
                     temperature=0.0
                 )
 
+                # Read-only tools only in the chat loop; mutating tools require the Confirm button.
                 tool_map = {
                     "find_free_slots": find_free_slots,
-                    "book_slot": book_slot,
                     "find_my_appointments": find_my_appointments,
-                    "cancel_appointment": cancel_appointment,
-                    "reschedule_appointment": reschedule_appointment,
                     "search_clinic_docs": search_clinic_docs,
                 }
+                lookup_ran = False
+                patient_msgs = _patient_messages_from_session()
 
                 for turn in range(5):
                     if turn > 0:
@@ -1289,14 +1270,25 @@ def chat_page():
                                     tool_res_parts.append(types.Part.from_function_response(name=fc.name, response={"result": res}))
                                 st.session_state.gemini_history.append(types.Content(role="user", parts=tool_res_parts))
 
-                            # Save pending action to st.session_state without running mutating tool
-                            args = mutating_call.args or {}
-                            status.write(format_tool_step_start(mutating_call.name, args))
+                            # Validate patient name before showing Confirm slip for book_slot
+                            args = dict(mutating_call.args or {})
                             single_fc_content = types.Content(
                                 role="model",
                                 parts=[types.Part.from_function_call(name=mutating_call.name, args=args)]
                             )
+                            if mutating_call.name == "book_slot":
+                                typed_name, typed_err = patient_typed_name(args.get("patient_name"), patient_msgs)
+                                if typed_err:
+                                    err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": typed_err})
+                                    st.session_state.gemini_history.append(single_fc_content)
+                                    st.session_state.gemini_history.append(types.Content(
+                                        role="user",
+                                        parts=[types.Part.from_function_response(name="book_slot", response={"result": err_res})]
+                                    ))
+                                    continue
+                                args["patient_name"] = typed_name
 
+                            status.write(format_tool_step_start(mutating_call.name, args))
                             st.session_state.pending_action = {
                                 "tool_name": mutating_call.name,
                                 "args": args,
@@ -1321,6 +1313,8 @@ def chat_page():
                                     result = {"success": False, "error": chk["reply"]}
                                 elif fn_name in tool_map:
                                     result = tool_map[fn_name](**fn_args)
+                                    if fn_name == "find_my_appointments":
+                                        lookup_ran = True
                                 else:
                                     result = {"error": f"Unknown tool '{fn_name}'"}
                                 result = guards.screen_tool_result("S2", st.session_state.session_id, result)
@@ -1359,10 +1353,16 @@ def chat_page():
                             st.session_state.gemini_history.append(summary_resp.candidates[0].content)
                         final_agent_text = summary_resp.text or ""
 
+                    guarded_text = guard_unconfirmed_mutation_reply(
+                        clean_reply(final_agent_text),
+                        mutating_succeeded=False,
+                        lookup_ran=lookup_ran,
+                        lang=detect_patient_language(patient_msgs),
+                    )
                     cleaned = guards.screen_output(
                         "S2",
                         st.session_state.session_id,
-                        clean_reply(final_agent_text),
+                        guarded_text,
                         {"system_instruction": config.system_instruction},
                     )["reply"]
                     st.session_state.messages.append({

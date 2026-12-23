@@ -18,8 +18,11 @@ from agent import (
     MODEL_NAME,
     call_gemini_with_retry,
     clean_reply,
+    detect_patient_language,
     get_clinic_now,
     get_system_instruction,
+    guard_unconfirmed_mutation_reply,
+    patient_typed_name,
 )
 
 MAX_TURNS_PER_MESSAGE = 5
@@ -153,6 +156,15 @@ async def run_chat() -> None:
                     print(f"Agent: {early_reply}", flush=True)
                     continue
 
+                mutating_succeeded = False
+                lookup_ran = False
+                patient_msgs = [
+                    str(getattr(p, "text", "") or "")
+                    for m in contents
+                    if getattr(m, "role", None) == "user"
+                    for p in (getattr(m, "parts", None) or [])
+                    if getattr(p, "text", None) is not None
+                ]
                 for _turn in range(MAX_TURNS_PER_MESSAGE):
                     if _turn > 0:
                         prepared_contents = memory.prepare_history(contents, session_key="S3:mcp-cli")
@@ -178,10 +190,16 @@ async def run_chat() -> None:
                     ]
 
                     if not function_calls:
+                        guarded_text = guard_unconfirmed_mutation_reply(
+                            clean_reply(response.text or ""),
+                            mutating_succeeded=mutating_succeeded,
+                            lookup_ran=lookup_ran,
+                            lang=detect_patient_language(patient_msgs),
+                        )
                         reply_text = guards.screen_output(
                             "S3",
                             "mcp-cli",
-                            clean_reply(response.text or ""),
+                            guarded_text,
                             {"system_instruction": config.system_instruction},
                         )["reply"]
                         print(f"Agent: {reply_text}", flush=True)
@@ -194,6 +212,18 @@ async def run_chat() -> None:
                         print(f"[tool] {tool_name}({json.dumps(tool_args)})", flush=True)
                         if tool_name == "search_clinic_docs":
                             print(f"Searching our clinic information: {tool_args.get('query', '')}", flush=True)
+
+                        if tool_name == "book_slot":
+                            typed_name, typed_err = patient_typed_name(tool_args.get("patient_name"), patient_msgs)
+                            if typed_err:
+                                tool_response_parts.append(
+                                    types.Part.from_function_response(
+                                        name=tool_name,
+                                        response={"error": typed_err},
+                                    )
+                                )
+                                continue
+                            tool_args["patient_name"] = typed_name
 
                         confirmed = True
                         mcp_tool = tool_map.get(tool_name)
@@ -253,6 +283,10 @@ async def run_chat() -> None:
                                     payload = {"result": payload}
                             except (json.JSONDecodeError, TypeError):
                                 payload = {"result": result_text}
+                        if tool_name == "find_my_appointments":
+                            lookup_ran = True
+                        if tool_name in guards.NEEDS_YES and isinstance(payload, dict) and payload.get("success") is True:
+                            mutating_succeeded = True
                         payload = guards.screen_tool_result("S3", "mcp-cli", payload)
 
                         tool_response_parts.append(

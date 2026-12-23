@@ -514,10 +514,138 @@ def sanitize_patient_name(patient_name: str) -> tuple[Optional[str], Optional[st
         return None, "Invalid patient name: cannot start with '=', '+', '-', or '@'."
     if len(cleaned) > 60:
         return None, "Invalid patient name: maximum 60 characters allowed."
-    invalid_names = {"unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous", "patient", "no name"}
-    if cleaned.lower() in invalid_names:
+    invalid_names = {
+        "unknown", "none", "null", "n/a", "na", "undefined", "user", "anonymous",
+        "patient", "no name", "guest", "customer", "client", "friend", "sir",
+        "madam", "maam", "ma'am", "bhai", "sister", "brother", "naam", "name",
+        "patient name", "your name", "full name", "not provided", "not given",
+        "missing", "pending", "tbd", "xxx", "abc", "asdf", "john doe", "jane doe",
+        "the patient",
+    }
+    if cleaned.lower() in invalid_names or not re.search(r"[A-Za-z]", cleaned):
         return None, f"Invalid patient name '{patient_name}'. A valid patient name is required."
     return cleaned, None
+
+
+def patient_typed_name(
+    patient_name: Optional[str],
+    patient_messages: list[str],
+    extra_known_names: Optional[list[str]] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    """Verify patient_name is valid AND its words were actually typed by the patient (or in verified profile)."""
+    cleaned, err = sanitize_patient_name(patient_name)
+    if err or not cleaned:
+        return None, err
+
+    # Strip doctor references like "Dr. Sana Malik" so doctor names aren't mistaken for the patient's name.
+    stripped_msgs = [
+        re.sub(r"\b(?:dr\.?|doctor)\s+[a-z]+(?:\s+[a-z]+)?\b", " ", str(m or ""), flags=re.IGNORECASE)
+        for m in (patient_messages or [])
+    ]
+    msg_tokens = set(re.findall(r"[a-z0-9]+", " ".join(stripped_msgs).lower()))
+    for extra in (extra_known_names or []):
+        msg_tokens.update(re.findall(r"[a-z0-9]+", str(extra or "").lower()))
+
+    name_tokens = re.findall(r"[a-z0-9]+", cleaned.lower())
+    if not name_tokens or not all(tok in msg_tokens for tok in name_tokens):
+        return None, "Patient name was not provided by the patient. Please ask the patient for their full name before booking."
+    return cleaned, None
+
+
+_ROMAN_URDU_CUES = {
+    "hai", "hain", "kya", "kal", "aaj", "parson", "parso", "mujhe", "mera",
+    "meri", "mere", "karna", "karni", "karein", "kar", "karo", "chahiye", "aap",
+    "nahi", "theek", "shukriya", "baje", "kitni", "kitna", "kitne", "kab",
+    "kahan", "kaun", "haan", "ji", "mein", "main", "hum", "ko", "ki", "ka", "ke",
+    "se", "par", "aur", "bhi", "subah", "shaam", "naam", "batao", "batayein",
+    "dikhao", "usay", "use", "saath", "pehle", "chahie",
+}
+
+
+def detect_patient_language(patient_messages: list[str]) -> str:
+    """Detect whether the patient's messages are Roman Urdu or English."""
+    joined = " ".join(str(m or "") for m in (patient_messages or []))
+    tokens = re.findall(r"[a-zA-Z]+", joined.lower())
+    ru_hits = sum(1 for t in tokens if t in _ROMAN_URDU_CUES)
+    if ru_hits >= 2:
+        return "Roman Urdu"
+    # Short follow-up like "subah 10am" paired with Roman Urdu cues
+    if any(t in {"subah", "shaam", "baje", "kal", "aaj", "batao", "karo", "dikhao", "naam"} for t in tokens):
+        return "Roman Urdu"
+    return "English"
+
+
+_MUTATION_CLAIM_RE = re.compile(
+    r"\b(?:"
+    r"has been (?:booked|confirmed|cancelled|canceled|moved|rescheduled)"
+    r"|successfully (?:booked|confirmed|cancelled|canceled|moved|rescheduled)"
+    r"|is (?:now )?(?:booked|confirmed|cancelled|canceled|moved|rescheduled)"
+    r"|appointment (?:is |has been )?(?:booked|confirmed|cancelled|canceled|moved|rescheduled)"
+    r"|(?:book|confirm|cancel|shift|reschedule)\s+ho\s+(?:gayi|gaya)\s+hai"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def build_action_status_reply(action: str, res: dict, args: dict, lang: str = "English") -> str:
+    """Return a truthful localized confirmation, cancellation-decline, or error reply."""
+    is_ur = (lang == "Roman Urdu")
+    succeeded = bool(isinstance(res, dict) and res.get("success") is True)
+    doc = args.get("new_doctor") or args.get("doctor") or "the doctor"
+    pat = args.get("patient_name") or ""
+
+    if succeeded:
+        if action == "book_slot":
+            t = res.get("time") or args.get("time") or ""
+            dt = res.get("date") or args.get("date") or ""
+            if is_ur:
+                dt_part = f" ({dt})" if dt else ""
+                return f"{pat} ke liye {doc} ke saath{dt_part} {t} par appointment book ho gayi hai. Consultation fee Rs. 2000 hai."
+            dt_part = f" on {dt}" if dt else ""
+            return f"Your appointment with {doc}{dt_part} at {t} for {pat} has been confirmed. Consultation fee is Rs. 2000."
+        if action == "cancel_appointment":
+            t = args.get("time") or ""
+            dt = args.get("date") or ""
+            if is_ur:
+                dt_part = f" ({dt})" if dt else ""
+                return f"{pat} ki {doc} ke saath{dt_part} {t} wali appointment cancel ho gayi hai."
+            dt_part = f" on {dt}" if dt else ""
+            return f"Your appointment with {doc}{dt_part} at {t} has been cancelled."
+        if action == "reschedule_appointment":
+            new_t = args.get("new_time") or ""
+            new_dt = args.get("new_date") or args.get("old_date") or ""
+            if is_ur:
+                dt_part = f" ({new_dt})" if new_dt else ""
+                return f"{pat} ki appointment {doc} ke saath{dt_part} {new_t} par shift ho gayi hai."
+            dt_part = f" on {new_dt}" if new_dt else ""
+            return f"Your appointment has been moved to {doc} at {new_t}{dt_part}."
+
+    if isinstance(res, dict) and res.get("cancelled") is not None and not succeeded and not res.get("error"):
+        if is_ur:
+            return "Koi tabdeeli nahi ki gayi. Agar aap koi aur doctor ya waqt chahein to bata dein."
+        return "Nothing was changed. Please let me know if you would like a different doctor or time."
+
+    err = (res.get("error") or res.get("message") or "Unable to complete the request.") if isinstance(res, dict) else "Unable to complete the request."
+    if is_ur:
+        return f"Maaf kijiyega, ye mukammal nahi ho saka: {err}"
+    return f"Sorry, I could not complete that: {err}"
+
+
+def guard_unconfirmed_mutation_reply(
+    reply: str,
+    mutating_succeeded: bool,
+    lookup_ran: bool = False,
+    lang: str = "English",
+) -> str:
+    """Block hallucinated 'booked/moved/cancelled' replies when no mutating tool succeeded."""
+    txt = str(reply or "").strip()
+    if mutating_succeeded or lookup_ran or not txt:
+        return txt
+    if _MUTATION_CLAIM_RE.search(txt) and not re.search(r"\b(?:not|could not|unable|failed|nahi|error)\b", txt, re.IGNORECASE):
+        if lang == "Roman Urdu":
+            return "Abhi koi appointment book, shift ya cancel nahi hui hai. Barah-e-karam apni tafseelat aur poora naam confirm karein."
+        return "No appointment has been booked, moved, or cancelled yet. Please provide all required details and confirm."
+    return txt
 
 
 def get_nearest_open_dates_for_doctor(doctor_name: str, start_date: date, count: int = 3) -> list[str]:
@@ -2016,6 +2144,15 @@ def handle_message(
 
     final_text = ""
     own_patient = ""
+    mutating_succeeded = False
+    lookup_ran = False
+    patient_msgs = [
+        str(getattr(p, "text", "") or "")
+        for m in history
+        if getattr(m, "role", None) == "user"
+        for p in (getattr(m, "parts", None) or [])
+        if getattr(p, "text", None) is not None
+    ]
     for _ in range(5):
         prepared = memory.prepare_history(history, session_key=f"S1:{session_id}")
         response = call_llm(client, model_name, prepared, config)
@@ -2027,9 +2164,19 @@ def handle_message(
             tool_response_parts = []
             for fn_call in response.function_calls:
                 fn_name = fn_call.name
-                fn_args = fn_call.args or {}
+                fn_args = dict(fn_call.args or {})
                 if fn_args.get("patient_name"):
                     own_patient = str(fn_args["patient_name"])
+
+                if fn_name == "book_slot":
+                    typed_name, typed_err = patient_typed_name(fn_args.get("patient_name"), patient_msgs)
+                    if typed_err:
+                        result = guards.screen_tool_result("S1", session_id, {"success": False, "error": typed_err})
+                        tool_response_parts.append(
+                            types.Part.from_function_response(name=fn_name, response={"result": result})
+                        )
+                        continue
+                    fn_args["patient_name"] = typed_name
 
                 confirmed = True
                 if fn_name in guards.NEEDS_YES:
@@ -2048,6 +2195,10 @@ def handle_message(
                     if fn_name == "search_clinic_docs":
                         print(f"Searching our clinic information: {fn_args.get('query', '')}")
                     result = tool_map[fn_name](**fn_args)
+                    if fn_name == "find_my_appointments":
+                        lookup_ran = True
+                    if fn_name in guards.NEEDS_YES and isinstance(result, dict) and result.get("success") is True:
+                        mutating_succeeded = True
                     if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
                         found = bool(result.get("success")) and (result.get("count", 1) > 0)
                         guards.record_lookup_result(f"S1:{session_id}", found)
@@ -2076,6 +2227,12 @@ def handle_message(
         final_text = summary_resp.text or ""
 
     cleaned = clean_reply(final_text)
+    cleaned = guard_unconfirmed_mutation_reply(
+        cleaned,
+        mutating_succeeded=mutating_succeeded,
+        lookup_ran=lookup_ran,
+        lang=detect_patient_language(patient_msgs),
+    )
     out_scr = guards.screen_output(
         "S1",
         session_id,
