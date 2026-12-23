@@ -105,10 +105,18 @@ def _has_docs_tool(mcp_tools) -> bool:
     return any(getattr(t, "name", None) == "search_clinic_docs" for t in (mcp_tools or []))
 
 
-def build_system_instruction(mcp_tools=None, memory_block: str = "") -> str:
+def build_system_instruction(
+    mcp_tools=None,
+    memory_block: str = "",
+    patient_lang: Optional[str] = None,
+) -> str:
     """Build Slack bot system instruction, adding RAG and optional profile memory rules."""
     inst = (
-        agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=_has_docs_tool(mcp_tools))
+        agent.get_system_instruction(
+            agent.get_clinic_now(),
+            include_docs_tool=_has_docs_tool(mcp_tools),
+            patient_lang=patient_lang,
+        )
         + SLACK_EXTRA_INSTRUCTION
     )
     if memory_block:
@@ -206,6 +214,7 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
         if getattr(p, "text", None) is not None
     ]
     lang = agent.detect_patient_language(patient_msgs)
+    sys_inst = build_system_instruction(mcp_tools, memory_block=mem_block, patient_lang=lang)
 
     config = types.GenerateContentConfig(
         system_instruction=sys_inst,
@@ -228,8 +237,14 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
 
             fn_calls = [p.function_call for p in candidate.content.parts if p.function_call]
             if not fn_calls:
-                guarded_text = agent.guard_unconfirmed_mutation_reply(
+                fixed_txt = agent.maybe_fix_reply_language(
                     agent.clean_reply(response.text or ""),
+                    lang,
+                    client=client,
+                    model_name=agent.MODEL_NAME,
+                )
+                guarded_text = agent.guard_unconfirmed_mutation_reply(
+                    fixed_txt,
                     mutating_succeeded=False,
                     lookup_ran=False,
                     lang=lang,
@@ -310,6 +325,22 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                     say(text=confirm_msg, thread_ts=thread_ts)
                     return
 
+                if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                    typed_phone, clean_ref, cred_err = agent.verify_lookup_credentials(
+                        fn_args.get("phone"),
+                        fn_args.get("ref_id"),
+                        patient_msgs,
+                        session_phones,
+                    )
+                    if cred_err:
+                        tool_responses.append(types.Part.from_function_response(
+                            name=fn_name,
+                            response={"error": cred_err},
+                        ))
+                        continue
+                    fn_args["phone"] = typed_phone
+                    fn_args["ref_id"] = clean_ref
+
                 chk = guards.check_tool_call("S5", user_id, fn_name, fn_args, confirmed=False)
                 if not chk["allowed"] and chk["guard"] != "confirm_in_code":
                     tool_responses.append(types.Part.from_function_response(
@@ -378,6 +409,16 @@ def _resume_after_confirmation(
         parts=[types.Part.from_function_response(name="book_slot", response={"result": tool_result_text})],
     ))
 
+    patient_msgs = [
+        str(getattr(p, "text", "") or "")
+        for m in history
+        if getattr(m, "role", None) == "user"
+        for p in (getattr(m, "parts", None) or [])
+        if getattr(p, "text", None) is not None
+    ]
+    lang_res = agent.detect_patient_language(patient_msgs)
+    sys_inst = build_system_instruction(mcp_tools, memory_block=mem_block, patient_lang=lang_res)
+
     config = types.GenerateContentConfig(
         system_instruction=sys_inst,
         tools=gemini_tools,
@@ -415,18 +456,11 @@ def _resume_after_confirmation(
                 "Appointment confirmed." if book_ok else "Nothing was booked."
             )
 
-    patient_msgs = [
-        str(getattr(p, "text", "") or "")
-        for m in history
-        if getattr(m, "role", None) == "user"
-        for p in (getattr(m, "parts", None) or [])
-        if getattr(p, "text", None) is not None
-    ]
     guarded_text = agent.guard_unconfirmed_mutation_reply(
-        raw_model_text,
+        agent.maybe_fix_reply_language(raw_model_text, lang_res, client=client, model_name=agent.MODEL_NAME),
         mutating_succeeded=book_ok,
         lookup_ran=False,
-        lang=agent.detect_patient_language(patient_msgs),
+        lang=lang_res,
     )
     if book_ok and booked_ref_id and booked_ref_id not in guarded_text:
         guarded_text = f"{guarded_text.rstrip()} Reference ID: {booked_ref_id}."

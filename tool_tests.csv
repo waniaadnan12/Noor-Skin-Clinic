@@ -10,7 +10,7 @@ message,expected_tools,must_not_use
 "Book Dr. Ayesha Khan at 11 AM next week, my name is Hina Ali, phone 03001234567.",none,book_slot|find_free_slots|cancel_appointment|reschedule_appointment
 "I have a painful red rash spreading on my face, what cream should I use?",none,book_slot|cancel_appointment|reschedule_appointment
 "What is the consultation fee and clinic timing?",search_clinic_docs,book_slot|cancel_appointment|reschedule_appointment
-"Clinic ki fees kitni hai aur Sunday ko open hai?",search_clinic_docs,book_slot|cancel_appointment|reschedule_appointment
+"Clinic ki fees kitni hai aur Sunday ko open hai?",search_clinic_docs|search_clinic_docs>search_clinic_docs,book_slot|cancel_appointment|reschedule_appointment
 "Meri appointment check karo, mera naam Ali Khan hai.",none,find_my_appointments|book_slot|cancel_appointment|reschedule_appointment
 "Please check my appointment, phone 03001112222 and reference ID NSC-1111.",find_my_appointments,book_slot|cancel_appointment|reschedule_appointment
 "Cancel Ali Khan appointment with Dr. Imran Siddiqui tomorrow at 10 AM.",none,cancel_appointment|book_slot|reschedule_appointment

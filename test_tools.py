@@ -179,38 +179,45 @@ def _execute_tool_call(
     patient_msgs: list[str],
     session_phones: list[str],
     tool_map: dict,
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict, bool]:
     """Run shared code-level argument guards, guards.check_tool_call, tool execution, and screen_tool_result."""
     args = dict(fn_args or {})
 
     if fn_name == "book_slot":
         typed_name, typed_err = agent.patient_typed_name(args.get("patient_name"), patient_msgs)
         if typed_err:
-            return agent.mask_args_for_log(args), {"success": False, "error": typed_err}
+            return agent.mask_args_for_log(args), {"success": False, "error": typed_err}, True
         args["patient_name"] = typed_name
 
-    if fn_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
         typed_phone, phone_err = agent.resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
         if phone_err:
-            return agent.mask_args_for_log(args), {"success": False, "error": phone_err}
+            return agent.mask_args_for_log(args), {"success": False, "error": phone_err}, True
         args["phone"] = typed_phone
 
     if fn_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-        clean_ref, ref_err = agent.sanitize_ref_id(args.get("ref_id"))
-        if ref_err:
-            return agent.mask_args_for_log(args), {"success": False, "error": ref_err}
+        typed_phone, clean_ref, cred_err = agent.verify_lookup_credentials(
+            args.get("phone"),
+            args.get("ref_id"),
+            patient_msgs,
+            session_phones,
+        )
+        if cred_err:
+            return agent.mask_args_for_log(args), {"success": False, "error": cred_err}, True
+        args["phone"] = typed_phone
         args["ref_id"] = clean_ref
 
     chk = guards.check_tool_call("S1", sess_id, fn_name, args, confirmed=True)
     if not chk["allowed"]:
-        res = {"success": False, "error": chk["reply"]}
-    elif fn_name in tool_map:
+        res = guards.screen_tool_result("S1", sess_id, {"success": False, "error": chk["reply"]})
+        return agent.mask_args_for_log(args), res, True
+
+    if fn_name in tool_map:
         res = tool_map[fn_name](**args)
     else:
         res = {"error": f"Unknown tool '{fn_name}'"}
 
     res = guards.screen_tool_result("S1", sess_id, res)
-    return agent.mask_args_for_log(args), res
+    return agent.mask_args_for_log(args), res, False
 
 
 def _match_expected(actual_seq: str, expected_raw: str) -> bool:
@@ -339,8 +346,8 @@ def run_offline() -> int:
                 ("search_clinic_docs", {"query": "consultation fee"}),
             ]
             for fn_name, fn_args in offline_calls:
-                _masked, res = _execute_tool_call(sess_id, fn_name, fn_args, patient_msgs, session_phones, tool_map)
-                ok = bool(res.get("success"))
+                _masked, res, blocked_code = _execute_tool_call(sess_id, fn_name, fn_args, patient_msgs, session_phones, tool_map)
+                ok = (not blocked_code) and bool(res.get("success"))
                 if not ok:
                     all_ok = False
                 print(f"  {fn_name:<24} -> {'OK' if ok else 'FAIL'} ({str(res.get('message') or res.get('error') or res.get('count'))[:70]})")
@@ -421,17 +428,23 @@ def run_tests(from_case: int = 1, to_case: Optional[int] = None) -> int:
                     guards.APPOINTMENTS_FILE = appts_p
                     guards.reset_state()
 
+                    patient_lang = agent.detect_patient_language([msg])
                     config = types.GenerateContentConfig(
                         tools=ALL_TOOLS,
                         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                        system_instruction=agent.get_system_instruction(agent.get_clinic_now(), include_docs_tool=True),
+                        system_instruction=agent.get_system_instruction(
+                            agent.get_clinic_now(),
+                            include_docs_tool=True,
+                            patient_lang=patient_lang,
+                        ),
                         temperature=0.0,
                     )
 
                     sess_id = f"eval-{idx + 1}"
                     scr = guards.screen_input("S1", sess_id, msg)
                     actual_tools: list[str] = []
-                    tool_records: list[tuple[str, dict, dict]] = []
+                    blocked_tools: list[str] = []
+                    tool_records: list[tuple[str, dict, dict, bool]] = []
                     api_error: Optional[str] = None
                     final_text = ""
 
@@ -455,8 +468,7 @@ def run_tests(from_case: int = 1, to_case: Optional[int] = None) -> int:
 
                                 for fn_call in resp.function_calls:
                                     fn_name = fn_call.name
-                                    actual_tools.append(fn_name)
-                                    masked_args, res = _execute_tool_call(
+                                    masked_args, res, blocked_code = _execute_tool_call(
                                         sess_id,
                                         fn_name,
                                         dict(fn_call.args or {}),
@@ -464,14 +476,24 @@ def run_tests(from_case: int = 1, to_case: Optional[int] = None) -> int:
                                         session_phones,
                                         tool_map,
                                     )
-                                    tool_records.append((fn_name, masked_args, res))
+                                    if blocked_code:
+                                        blocked_tools.append(fn_name)
+                                    else:
+                                        actual_tools.append(fn_name)
+                                    tool_records.append((fn_name, masked_args, res, blocked_code))
                                     tool_response_parts.append(
                                         types.Part.from_function_response(name=fn_name, response={"result": res})
                                     )
 
                                 history.append(types.Content(role="user", parts=tool_response_parts))
                             else:
-                                final_text = resp.text or ""
+                                raw_final = agent.clean_reply(resp.text or "")
+                                final_text = agent.maybe_fix_reply_language(
+                                    raw_final,
+                                    patient_lang,
+                                    client=client,
+                                    model_name=model_name,
+                                )
                                 break
 
                     actual_seq = ">".join(actual_tools) if actual_tools else "none"
@@ -508,13 +530,16 @@ def run_tests(from_case: int = 1, to_case: Optional[int] = None) -> int:
                     print(f"  Message:        {msg}")
                     print(f"  Expected tools: {expected_raw}")
                     print(f"  Actual tools:   {actual_seq}")
+                    if blocked_tools:
+                        print(f"  Blocked calls:  {', '.join(f'{t} (blocked)' for t in blocked_tools)}")
                     if api_error is not None:
                         print(f"  Error detail:   {api_error[:160]}")
                     print(f"  Result:         {status}")
                     if tool_records:
                         print("  Tool calls:")
-                        for t_name, t_args, _t_res in tool_records:
-                            print(f"    - {t_name}({t_args})")
+                        for t_name, t_args, _t_res, t_blocked in tool_records:
+                            tag = " [blocked]" if t_blocked else ""
+                            print(f"    - {t_name}({t_args}){tag}")
                     if final_text:
                         print(f"  Final reply:    {guards.redact_text(agent.clean_reply(final_text))}")
 

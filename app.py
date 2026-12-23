@@ -69,8 +69,10 @@ from agent import (
     patient_typed_name,
     resolve_session_phone,
     sanitize_ref_id,
+    verify_lookup_credentials,
     mask_phone_last4,
     detect_patient_language,
+    maybe_fix_reply_language,
     build_action_status_reply,
     guard_unconfirmed_mutation_reply,
 )
@@ -94,7 +96,7 @@ def _finalize_confirm_reply(action: str, res: dict, args: dict, api_key_val: str
     config = types.GenerateContentConfig(
         tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True),
+        system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True, patient_lang=lang),
         temperature=0.0,
     )
     try:
@@ -110,6 +112,8 @@ def _finalize_confirm_reply(action: str, res: dict, args: dict, api_key_val: str
         reply_text = build_action_status_reply(action, res, args, lang=lang)
     elif lang == "Roman Urdu" and detect_patient_language([reply_text]) != "Roman Urdu":
         reply_text = build_action_status_reply(action, res, args, lang="Roman Urdu")
+    elif lang == "English" and detect_patient_language([reply_text]) == "Roman Urdu":
+        reply_text = build_action_status_reply(action, res, args, lang="English")
 
     ref_id = str(res.get("ref_id") or "").strip() if isinstance(res, dict) else ""
     if succeeded and ref_id and ref_id not in reply_text:
@@ -1080,15 +1084,17 @@ def chat_page():
                         with st.spinner("Cancelling appointment..."):
                             patient_msgs = _patient_messages_from_session()
                             session_phones = guards.get_session_phones("S2", st.session_state.session_id)
-                            eff_msgs = [str(args.get("phone") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
+                            eff_msgs = [str(args.get("phone") or ""), str(args.get("ref_id") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
                             eff_phones = [str(args.get("phone") or "")] if (pending.get("restored") and not session_phones and args.get("phone")) else session_phones
                             try:
-                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), eff_msgs, eff_phones)
-                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
-                                if phone_err:
-                                    res = {"success": False, "error": phone_err}
-                                elif ref_err:
-                                    res = {"success": False, "error": ref_err}
+                                typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                    args.get("phone"),
+                                    args.get("ref_id"),
+                                    eff_msgs,
+                                    eff_phones,
+                                )
+                                if cred_err:
+                                    res = {"success": False, "error": cred_err}
                                 else:
                                     args["phone"] = typed_phone
                                     args["ref_id"] = clean_ref
@@ -1205,15 +1211,17 @@ def chat_page():
                         with st.spinner("Rescheduling appointment..."):
                             patient_msgs = _patient_messages_from_session()
                             session_phones = guards.get_session_phones("S2", st.session_state.session_id)
-                            eff_msgs = [str(args.get("phone") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
+                            eff_msgs = [str(args.get("phone") or ""), str(args.get("ref_id") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
                             eff_phones = [str(args.get("phone") or "")] if (pending.get("restored") and not session_phones and args.get("phone")) else session_phones
                             try:
-                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), eff_msgs, eff_phones)
-                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
-                                if phone_err:
-                                    res = {"success": False, "error": phone_err}
-                                elif ref_err:
-                                    res = {"success": False, "error": ref_err}
+                                typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                    args.get("phone"),
+                                    args.get("ref_id"),
+                                    eff_msgs,
+                                    eff_phones,
+                                )
+                                if cred_err:
+                                    res = {"success": False, "error": cred_err}
                                 else:
                                     args["phone"] = typed_phone
                                     args["ref_id"] = clean_ref
@@ -1380,11 +1388,14 @@ def chat_page():
                 status.write(f"Gemini is busy, retrying in {seconds} seconds...")
 
             try:
+                patient_msgs = _patient_messages_from_session()
+                session_phones = guards.get_session_phones("S2", st.session_state.session_id)
+                reply_lang = detect_patient_language(patient_msgs)
                 client = create_gemini_client(api_key)
                 config = types.GenerateContentConfig(
                     tools=[find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment, search_clinic_docs],
                     automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                    system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True),
+                    system_instruction=get_system_instruction(get_clinic_now(), include_docs_tool=True, patient_lang=reply_lang),
                     temperature=0.0
                 )
 
@@ -1395,8 +1406,6 @@ def chat_page():
                     "search_clinic_docs": search_clinic_docs,
                 }
                 lookup_ran = False
-                patient_msgs = _patient_messages_from_session()
-                session_phones = guards.get_session_phones("S2", st.session_state.session_id)
 
                 for turn in range(5):
                     if turn > 0:
@@ -1424,10 +1433,14 @@ def chat_page():
                                     fc_args = dict(fc.args or {})
                                     status.write(format_tool_step_start(fc.name, fc_args))
                                     if fc.name == "find_my_appointments":
-                                        typed_phone, phone_err = resolve_session_phone(fc_args.get("phone"), patient_msgs, session_phones)
-                                        clean_ref, ref_err = sanitize_ref_id(fc_args.get("ref_id"))
-                                        if phone_err or ref_err:
-                                            res = {"success": False, "error": phone_err or ref_err, "count": 0, "appointments": []}
+                                        typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                            fc_args.get("phone"),
+                                            fc_args.get("ref_id"),
+                                            patient_msgs,
+                                            session_phones,
+                                        )
+                                        if cred_err:
+                                            res = {"success": False, "error": cred_err, "count": 0, "appointments": []}
                                             res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                                             status.write(format_tool_step_result(fc.name, fc_args, res))
                                             tools_executed.append(format_tool_call_plain(fc.name, fc_args, res))
@@ -1473,7 +1486,7 @@ def chat_page():
                                     continue
                                 args["patient_name"] = typed_name
 
-                            if mutating_call.name in MUTATING_TOOLS:
+                            if mutating_call.name == "book_slot":
                                 typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
                                 if phone_err:
                                     err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": phone_err})
@@ -1485,15 +1498,21 @@ def chat_page():
                                     continue
                                 args["phone"] = typed_phone
                             if mutating_call.name in ("cancel_appointment", "reschedule_appointment"):
-                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
-                                if ref_err:
-                                    err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": ref_err})
+                                typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                    args.get("phone"),
+                                    args.get("ref_id"),
+                                    patient_msgs,
+                                    session_phones,
+                                )
+                                if cred_err:
+                                    err_res = guards.screen_tool_result("S2", st.session_state.session_id, {"success": False, "error": cred_err})
                                     st.session_state.gemini_history.append(single_fc_content)
                                     st.session_state.gemini_history.append(types.Content(
                                         role="user",
                                         parts=[types.Part.from_function_response(name=mutating_call.name, response={"result": err_res})]
                                     ))
                                     continue
+                                args["phone"] = typed_phone
                                 args["ref_id"] = clean_ref
 
                             status.write(format_tool_step_start(mutating_call.name, args))
@@ -1527,13 +1546,17 @@ def chat_page():
 
                                 status.write(format_tool_step_start(fn_name, fn_args))
                                 if fn_name == "find_my_appointments":
-                                    typed_phone, phone_err = resolve_session_phone(fn_args.get("phone"), patient_msgs, session_phones)
-                                    clean_ref, ref_err = sanitize_ref_id(fn_args.get("ref_id"))
-                                    if phone_err or ref_err:
+                                    typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                        fn_args.get("phone"),
+                                        fn_args.get("ref_id"),
+                                        patient_msgs,
+                                        session_phones,
+                                    )
+                                    if cred_err:
                                         result = guards.screen_tool_result(
                                             "S2",
                                             st.session_state.session_id,
-                                            {"success": False, "error": phone_err or ref_err, "count": 0, "appointments": []},
+                                            {"success": False, "error": cred_err, "count": 0, "appointments": []},
                                         )
                                         status.write(format_tool_step_result(fn_name, fn_args, result))
                                         tools_executed.append(format_tool_call_plain(fn_name, fn_args, result))
@@ -1594,11 +1617,17 @@ def chat_page():
                             st.session_state.gemini_history.append(summary_resp.candidates[0].content)
                         final_agent_text = summary_resp.text or ""
 
-                    guarded_text = guard_unconfirmed_mutation_reply(
+                    fixed_reply_text = maybe_fix_reply_language(
                         clean_reply(final_agent_text),
+                        reply_lang,
+                        client=client,
+                        model_name=MODEL_NAME,
+                    )
+                    guarded_text = guard_unconfirmed_mutation_reply(
+                        fixed_reply_text,
                         mutating_succeeded=False,
                         lookup_ran=lookup_ran,
-                        lang=detect_patient_language(patient_msgs),
+                        lang=reply_lang,
                     )
                     cleaned = guards.screen_output(
                         "S2",

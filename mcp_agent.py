@@ -27,9 +27,11 @@ from agent import (
     guard_unconfirmed_mutation_reply,
     is_gemini_transient_error,
     mask_args_for_log,
+    maybe_fix_reply_language,
     patient_typed_name,
     resolve_session_phone,
     sanitize_ref_id,
+    verify_lookup_credentials,
 )
 
 MAX_TURNS_PER_MESSAGE = 5
@@ -45,10 +47,14 @@ def has_docs_tool(mcp_tools) -> bool:
     return any(getattr(t, "name", None) == "search_clinic_docs" for t in (mcp_tools or []))
 
 
-def build_system_instruction(mcp_tools, now=None) -> str:
+def build_system_instruction(mcp_tools, now=None, patient_lang: Optional[str] = None) -> str:
     """Build system instruction, adding the RAG rule only when search_clinic_docs is available."""
     return (
-        get_system_instruction(now or get_clinic_now(), include_docs_tool=has_docs_tool(mcp_tools))
+        get_system_instruction(
+            now or get_clinic_now(),
+            include_docs_tool=has_docs_tool(mcp_tools),
+            patient_lang=patient_lang,
+        )
         + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
         "so do not ask again in the chat. "
         "If the patient declined, reply that nothing was done, and ask whether they want a different doctor or time. "
@@ -159,6 +165,11 @@ async def run_chat() -> None:
                     break
 
                 init_len = len(contents)
+                turn_lang = detect_patient_language([
+                    *(str(getattr(p, "text", "") or "") for m in contents if getattr(m, "role", None) == "user" for p in (getattr(m, "parts", None) or []) if getattr(p, "text", None) is not None),
+                    user_input,
+                ])
+                config.system_instruction = build_system_instruction(mcp_tools, patient_lang=turn_lang)
                 try:
                     early_reply, response = call_s3_turn(user_input, contents, client, config)
                 except Exception as exc:
@@ -209,8 +220,14 @@ async def run_chat() -> None:
                         ]
 
                         if not function_calls:
-                            guarded_text = guard_unconfirmed_mutation_reply(
+                            fixed_txt = maybe_fix_reply_language(
                                 clean_reply(response.text or ""),
+                                lang,
+                                client=client,
+                                model_name=MODEL_NAME,
+                            )
+                            guarded_text = guard_unconfirmed_mutation_reply(
+                                fixed_txt,
                                 mutating_succeeded=mutating_succeeded,
                                 lookup_ran=lookup_ran,
                                 lang=lang,
@@ -244,7 +261,7 @@ async def run_chat() -> None:
                                     continue
                                 tool_args["patient_name"] = typed_name
 
-                            if tool_name in ("book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment"):
+                            if tool_name == "book_slot":
                                 typed_phone, phone_err = resolve_session_phone(tool_args.get("phone"), patient_msgs, session_phones)
                                 if phone_err:
                                     tool_response_parts.append(
@@ -257,15 +274,21 @@ async def run_chat() -> None:
                                 tool_args["phone"] = typed_phone
 
                             if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
-                                clean_ref, ref_err = sanitize_ref_id(tool_args.get("ref_id"))
-                                if ref_err:
+                                typed_phone, clean_ref, cred_err = verify_lookup_credentials(
+                                    tool_args.get("phone"),
+                                    tool_args.get("ref_id"),
+                                    patient_msgs,
+                                    session_phones,
+                                )
+                                if cred_err:
                                     tool_response_parts.append(
                                         types.Part.from_function_response(
                                             name=tool_name,
-                                            response={"error": ref_err},
+                                            response={"error": cred_err},
                                         )
                                     )
                                     continue
+                                tool_args["phone"] = typed_phone
                                 tool_args["ref_id"] = clean_ref
 
                             confirmed = True

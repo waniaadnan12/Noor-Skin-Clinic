@@ -210,7 +210,7 @@ def build_server(role: str = "desk") -> MCPServer:
             "When NOT to use: never use for urgent/emergency symptoms, Sundays, dates beyond 15 days, or without checking availability first. "
             "Errors: returns an error if the patient name or phone is invalid, or if the slot is unavailable. "
             "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'), phone (required, e.g. '03001234567'). "
-            "Returns: booking confirmation details including unique ref_id (e.g. NSC-7K3Q) and last 4 digits of phone only."
+            "Returns: booking confirmation details including unique ref_id (e.g. NSC-XXXX) and last 4 digits of phone only."
         ),
     )
     def book_slot(
@@ -283,7 +283,7 @@ def build_server(role: str = "desk") -> MCPServer:
                 "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
                 "When NOT to use: do not use without both phone and ref_id. If the patient lost their reference ID, tell them to contact the clinic directly. "
                 "Errors: returns an error if the phone or ref_id is missing or invalid. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-7K3Q'). "
+                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'). "
                 "Returns: a dict with count and matching appointment (last 4 digits of phone only)."
             ),
         )
@@ -302,7 +302,7 @@ def build_server(role: str = "desk") -> MCPServer:
                 "IMPORTANT: Call find_my_appointments first and confirm before cancelling. "
                 "When NOT to use: do not guess details, cancel past appointments, or proceed without both phone and ref_id. "
                 "Errors: returns an error if no matching appointment is found or details are invalid. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-7K3Q'), doctor (optional), time (optional), date (optional). "
+                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), doctor (optional), time (optional), date (optional). "
                 "Returns: cancellation confirmation details including ref_id."
             ),
         )
@@ -327,7 +327,7 @@ def build_server(role: str = "desk") -> MCPServer:
                 "IMPORTANT: Call find_my_appointments first and confirm the new date/time with the patient. "
                 "When NOT to use: do not move an appointment without both phone and ref_id or without patient confirmation. "
                 "Errors: returns an error if the booking is not found or the new slot is unavailable. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-7K3Q'), "
+                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), "
                 "new_time (e.g. '2:20 PM'), new_date (optional), new_doctor (optional), doctor (optional), old_time (optional), old_date (optional). "
                 "Returns: confirmation with ref_id and old/new appointment details."
             ),
