@@ -237,10 +237,20 @@ uv run python rag_check.py --via-mcp
 | What | Where it lives | How long | Who writes it | Deleted by "forget me"? |
 | :--- | :--- | :--- | :--- | :--- |
 | Chat messages (this chat) | In memory only (`S1`–`S3`); or `memory.db` on Slack (`S5`), max 12 messages & 4000 chars, redacted | 24 hours | Code (`save_chat_message` / `prepare_history`) | Yes |
+| Pending confirmations (Confirm slips / Slack `yes` prompts) | `durable.db` (`S2` Streamlit & `S5` Slack; args erased once done/failed/cancelled/expired) | 15 minutes | Code (`durable.py`) | Yes |
 | Name for bookings, preferred language, preferred doctor, usual time | `memory.db` (`profiles` table, Slack `S5` only) | 90 days without use | Code from validated facts only (`update_profile_from_event`) | Yes |
 | Urgent follow-up contact | `urgent_followups.csv` (gitignored) | Masked to last 4 digits after **Mark contacted** | Code (`save_urgent_contact`) | Withdrawn (status `"withdrawn"`, name & phone erased) |
 | Admin conversation log | `conversations.csv` (redacted) | Session log | Code (`append_conversation_row`) | Yes (the session's rows are removed) |
 | Bookings | `appointments.csv` | Clinic record | Booking tools | No (patient cancels in the chat) |
+
+### Restart safety
+
+- **Streamlit (`app.py`, `S2`) and Slack (`slack_bot.py`, `S5`)** store waiting confirmations in SQLite (`durable.db`, gitignored) via `durable.py` with a 15-minute expiry and random per-action `action_id`:
+  - Streamlit keeps a random unguessable session ID (`secrets.token_urlsafe`) in `st.query_params` (`?sid=...`) and `st.session_state`, restoring waiting Confirm slips across page refreshes, admin visits, or server restarts (`"New chat"` cancels the waiting row and rotates the session ID).
+  - Confirming runs an atomic SQLite `waiting -> started` claim so double-clicks or duplicate events cannot execute the change twice, then erases stored args (`patient_name`, `phone`, `ref_id`) immediately when finished, failed, cancelled, or expired.
+  - Slack also stores processed `event_id`s / message timestamps in `durable.db` so resent events after a restart are ignored.
+  - If a confirmation is found in `started` status after a crash or restart, it is **never** automatically re-run; the patient is told we could not verify whether it completed and asked to contact the clinic directly.
+- **Terminal agents (`agent.py` and `mcp_agent.py`):** Because terminal `input()` prompts cannot survive closing the process, `agent.py` and `mcp_agent.py` do **not** keep pending confirmation state across restarts.
 
 ### NEVER KEPT
 

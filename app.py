@@ -44,6 +44,7 @@ os.environ["GEMINI_API_KEY"] = api_key
 
 # Import agent resources, instructions, tools, and helpers from agent.py
 import agent
+import durable
 import memory
 from clinic_rag import search_clinic_docs
 from agent import (
@@ -241,8 +242,59 @@ CONVERSATIONS_FILE = os.path.join(agent.BASE_DIR, "conversations.csv")
 REVIEW_LOG_FILE = os.path.join(agent.BASE_DIR, "review_log.csv")
 
 def generate_session_id() -> str:
-    """Create a short human-friendly session reference like CH-1A2B3C."""
-    return "CH-" + "".join(secrets.choice("0123456789ABCDEF") for _ in range(6))
+    """Create a random unguessable session id (urlsafe token)."""
+    return secrets.token_urlsafe(16)
+
+
+def _sync_session_query_param() -> None:
+    """Ensure URL ?sid=... matches the active session_id (restoring after Admin page visits)."""
+    sid = st.session_state.get("session_id", "")
+    if sid and str(st.query_params.get("sid") or "") != sid:
+        st.query_params["sid"] = sid
+
+
+def _claim_or_abort_pending(pending: dict) -> bool:
+    """Atomically claim a durable pending action; on duplicate/expired/started, notify & abort."""
+    action_id = str(pending.get("action_id") or "")
+    claimed, prev_row = durable.claim_pending(action_id, owner_key=st.session_state.session_id)
+    if claimed:
+        return True
+    prev_status = (prev_row or {}).get("status", "")
+    if prev_status == "started":
+        msg = "We could not verify whether your previous request completed. Please contact the clinic directly before trying again."
+    elif prev_status == "expired":
+        msg = "This confirmation expired after 15 minutes. Nothing was changed; please submit your request again."
+    else:
+        msg = "This action was already handled. Nothing was changed again."
+    st.session_state.messages.append({"role": "Agent", "content": msg, "tools": []})
+    st.session_state.pending_action = None
+    st.rerun()
+    return False
+
+
+def _cancel_pending_choice(tool_name: str, pending: dict, args: dict, declined_res: dict) -> None:
+    """Atomically cancel/decline a pending slip, log reply, erase args, and rerun."""
+    if not _claim_or_abort_pending(pending):
+        return
+    durable.finish_pending(str(pending.get("action_id") or ""), "cancelled")
+    patient_msgs = _patient_messages_from_session()
+    tool_plain = format_tool_call_plain(tool_name, args, declined_res)
+    tools_list = list(pending.get("tools_so_far") or [])
+    tools_list.append(tool_plain)
+    mc = pending.get("pending_model_content") or types.Content(
+        role="model",
+        parts=[types.Part.from_function_call(name=tool_name, args=agent.mask_args_for_log(args))],
+    )
+    st.session_state.gemini_history.append(mc)
+    st.session_state.gemini_history.append(types.Content(
+        role="user",
+        parts=[types.Part.from_function_response(name=tool_name, response={"result": declined_res})],
+    ))
+    reply_text = _finalize_confirm_reply(tool_name, declined_res, args, api_key, patient_msgs)
+    st.session_state.messages.append({"role": "Agent", "content": reply_text, "tools": tools_list})
+    append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
+    st.session_state.pending_action = None
+    st.rerun()
 
 def append_conversation_row(session_id: str, role: str, text: str, tools: list[str] | None = None) -> None:
     """Append a single conversation turn row to conversations.csv, ignoring PermissionError."""
@@ -582,13 +634,19 @@ if "confirmed_slip" not in st.session_state:
     st.session_state.confirmed_slip = None
 if "last_tool_choices" not in st.session_state:
     st.session_state.last_tool_choices = []
+_qp_sid = str(st.query_params.get("sid") or "").strip()
 if "session_id" not in st.session_state:
-    st.session_state.session_id = generate_session_id()
+    if re.fullmatch(r"[A-Za-z0-9_-]{16,64}", _qp_sid):
+        st.session_state.session_id = _qp_sid
+    else:
+        st.session_state.session_id = generate_session_id()
 if "memory_purged" not in st.session_state:
     memory.purge_expired()
+    durable.expire_old()
     st.session_state.memory_purged = True
 
 def chat_page():
+    _sync_session_query_param()
     # Global trigger for prompt submission
     prompt_to_process = None
 
@@ -605,6 +663,7 @@ def chat_page():
         with header_col2:
             st.markdown('<div class="top-new-chat-wrapper">', unsafe_allow_html=True)
             if st.button("New chat", key="btn_top_new_chat", use_container_width=True):
+                durable.cancel_owner_waiting("S2", st.session_state.session_id)
                 st.session_state.messages = []
                 st.session_state.gemini_history = []
                 st.session_state.pending_action = None
@@ -612,6 +671,7 @@ def chat_page():
                 st.session_state.confirmed_slip = None
                 st.session_state.last_tool_choices = []
                 st.session_state.session_id = generate_session_id()
+                st.query_params["sid"] = st.session_state.session_id
                 st.rerun()
             st.markdown('</div>', unsafe_allow_html=True)
 
@@ -843,6 +903,30 @@ def chat_page():
         st.markdown('</div></div>', unsafe_allow_html=True)
 
     # -----------------------------------------------------------------------------
+    # Restore Durable Pending Confirmation or Interrupted 'started' Warning
+    # -----------------------------------------------------------------------------
+    if st.session_state.pending_action is None:
+        _restored = durable.get_latest_pending("S2", st.session_state.session_id)
+        if _restored:
+            if _restored.get("status") == "started":
+                st.warning(
+                    "We could not verify whether your previous request completed. "
+                    "Please contact the clinic directly before trying again."
+                )
+                if st.button("Dismiss", key="btn_dismiss_started"):
+                    durable.finish_pending(_restored["action_id"], "failed")
+                    st.rerun()
+            elif _restored.get("status") == "waiting":
+                st.session_state.pending_action = {
+                    "action_id": _restored["action_id"],
+                    "tool_name": _restored["tool_name"],
+                    "args": _restored["args"],
+                    "pending_model_content": None,
+                    "tools_so_far": list((_restored.get("extra") or {}).get("tools_so_far") or []),
+                    "restored": True,
+                }
+
+    # -----------------------------------------------------------------------------
     # Ask Before Acting: Gate for ALL mutating tools (book, cancel, reschedule)
     # -----------------------------------------------------------------------------
     if st.session_state.pending_action:
@@ -885,85 +969,80 @@ def chat_page():
             c1, c2 = st.columns([1, 1])
             with c1:
                 if st.button("Confirm booking", type="primary", use_container_width=True):
-                    with st.spinner("Checking the diary..."):
-                        patient_msgs = _patient_messages_from_session()
-                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
-                        try:
-                            typed_name, typed_err = patient_typed_name(args.get("patient_name"), patient_msgs)
-                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
-                            if typed_err:
-                                res = {"success": False, "error": typed_err}
-                            elif phone_err:
-                                res = {"success": False, "error": phone_err}
-                            else:
-                                args["patient_name"] = typed_name
-                                args["phone"] = typed_phone
-                                chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
-                                if not chk["allowed"]:
-                                    res = {"success": False, "error": chk["reply"]}
+                    if _claim_or_abort_pending(pending):
+                        with st.spinner("Checking the diary..."):
+                            patient_msgs = _patient_messages_from_session()
+                            session_phones = guards.get_session_phones("S2", st.session_state.session_id)
+                            eff_msgs = [str(args.get("patient_name") or ""), str(args.get("phone") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
+                            eff_phones = [str(args.get("phone") or "")] if (pending.get("restored") and not session_phones and args.get("phone")) else session_phones
+                            try:
+                                typed_name, typed_err = patient_typed_name(args.get("patient_name"), eff_msgs)
+                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), eff_msgs, eff_phones)
+                                if typed_err:
+                                    res = {"success": False, "error": typed_err}
+                                elif phone_err:
+                                    res = {"success": False, "error": phone_err}
                                 else:
-                                    res = book_slot(**args)
-                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
-                        except Exception as e:
-                            res = {"success": False, "error": str(e)}
+                                    args["patient_name"] = typed_name
+                                    args["phone"] = typed_phone
+                                    chk = guards.check_tool_call("S2", st.session_state.session_id, "book_slot", args, confirmed=True)
+                                    if not chk["allowed"]:
+                                        res = {"success": False, "error": chk["reply"]}
+                                    else:
+                                        res = book_slot(**args)
+                                res = guards.screen_tool_result("S2", st.session_state.session_id, res)
+                            except Exception as e:
+                                res = {"success": False, "error": str(e)}
 
-                        tool_plain = format_tool_call_plain("book_slot", args, res)
-                        pending["tools_so_far"].append(tool_plain)
+                            succeeded = bool(isinstance(res, dict) and res.get("success") is True)
+                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
 
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="book_slot", response={"result": res})]
-                        ))
+                            tool_plain = format_tool_call_plain("book_slot", args, res)
+                            tools_list = list(pending.get("tools_so_far") or [])
+                            tools_list.append(tool_plain)
 
-                        reply_text = _finalize_confirm_reply("book_slot", res, args, api_key, patient_msgs)
+                            mc = pending.get("pending_model_content") or types.Content(
+                                role="model",
+                                parts=[types.Part.from_function_call(name="book_slot", args=agent.mask_args_for_log(args))],
+                            )
+                            st.session_state.gemini_history.append(mc)
+                            st.session_state.gemini_history.append(types.Content(
+                                role="user",
+                                parts=[types.Part.from_function_response(name="book_slot", response={"result": res})]
+                            ))
 
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
+                            reply_text = _finalize_confirm_reply("book_slot", res, args, api_key, eff_msgs)
 
-                        if isinstance(res, dict) and res.get("success") is True:
-                            st.session_state.confirmed_slip = {
-                                "action": "book",
-                                "doctor": res.get("doctor", doc),
-                                "time": res.get("time", t),
-                                "date": res.get("date", dt),
-                                "patient_name": res.get("patient_name", args.get("patient_name", pat)),
-                                "ref_id": res.get("ref_id", ""),
-                                "phone_last4": res.get("phone_last4", ""),
-                            }
+                            st.session_state.messages.append({
+                                "role": "Agent",
+                                "content": reply_text,
+                                "tools": tools_list
+                            })
+                            append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
 
-                        st.session_state.pending_action = None
-                        st.rerun()
+                            if succeeded:
+                                st.session_state.confirmed_slip = {
+                                    "action": "book",
+                                    "doctor": res.get("doctor", doc),
+                                    "time": res.get("time", t),
+                                    "date": res.get("date", dt),
+                                    "patient_name": res.get("patient_name", args.get("patient_name", pat)),
+                                    "ref_id": res.get("ref_id", ""),
+                                    "phone_last4": res.get("phone_last4", ""),
+                                }
+
+                            st.session_state.pending_action = None
+                            st.rerun()
 
             with c2:
                 if st.button("Cancel", type="secondary", use_container_width=True):
                     with st.spinner("Checking the diary..."):
-                        patient_msgs = _patient_messages_from_session()
-                        res = {"success": False, "cancelled": True, "message": "Patient cancelled the booking."}
-                        tool_plain = format_tool_call_plain("book_slot", args, res)
-                        pending["tools_so_far"].append(tool_plain)
-
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="book_slot", response={"result": res})]
-                        ))
-
-                        reply_text = _finalize_confirm_reply("book_slot", res, args, api_key, patient_msgs)
-
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
-
-                        st.session_state.pending_action = None
-                        st.rerun()
+                        _cancel_pending_choice(
+                            "book_slot",
+                            pending,
+                            args,
+                            {"success": False, "cancelled": True, "message": "Patient cancelled the booking."},
+                        )
 
         elif tool_name == "cancel_appointment":
             ref_id = args.get("ref_id", "")
@@ -996,95 +1075,90 @@ def chat_page():
             c1, c2 = st.columns([1, 1])
             with c1:
                 if st.button("Confirm cancellation", type="primary", use_container_width=True):
-                    with st.spinner("Cancelling appointment..."):
-                        patient_msgs = _patient_messages_from_session()
-                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
-                        try:
-                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
-                            clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
-                            if phone_err:
-                                res = {"success": False, "error": phone_err}
-                            elif ref_err:
-                                res = {"success": False, "error": ref_err}
-                            else:
-                                args["phone"] = typed_phone
-                                args["ref_id"] = clean_ref
-                                chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
-                                if not chk["allowed"]:
-                                    res = {"success": False, "error": chk["reply"]}
+                    if _claim_or_abort_pending(pending):
+                        with st.spinner("Cancelling appointment..."):
+                            patient_msgs = _patient_messages_from_session()
+                            session_phones = guards.get_session_phones("S2", st.session_state.session_id)
+                            eff_msgs = [str(args.get("phone") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
+                            eff_phones = [str(args.get("phone") or "")] if (pending.get("restored") and not session_phones and args.get("phone")) else session_phones
+                            try:
+                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), eff_msgs, eff_phones)
+                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
+                                if phone_err:
+                                    res = {"success": False, "error": phone_err}
+                                elif ref_err:
+                                    res = {"success": False, "error": ref_err}
                                 else:
-                                    res = cancel_appointment(**args)
-                                    found_ok = bool(isinstance(res, dict) and res.get("success") is True)
-                                    guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                    guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
-                                    guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
-                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
-                        except Exception as e:
-                            res = {"success": False, "error": str(e)}
+                                    args["phone"] = typed_phone
+                                    args["ref_id"] = clean_ref
+                                    chk = guards.check_tool_call("S2", st.session_state.session_id, "cancel_appointment", args, confirmed=True)
+                                    if not chk["allowed"]:
+                                        res = {"success": False, "error": chk["reply"]}
+                                    else:
+                                        res = cancel_appointment(**args)
+                                        found_ok = bool(isinstance(res, dict) and res.get("success") is True)
+                                        guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                        guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
+                                        guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
+                                res = guards.screen_tool_result("S2", st.session_state.session_id, res)
+                            except Exception as e:
+                                res = {"success": False, "error": str(e)}
 
-                        tool_plain = format_tool_call_plain("cancel_appointment", args, res)
-                        pending["tools_so_far"].append(tool_plain)
+                            succeeded = bool(isinstance(res, dict) and res.get("success") is True)
+                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
 
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="cancel_appointment", response={"result": res})]
-                        ))
+                            tool_plain = format_tool_call_plain("cancel_appointment", args, res)
+                            tools_list = list(pending.get("tools_so_far") or [])
+                            tools_list.append(tool_plain)
 
-                        reply_text = _finalize_confirm_reply("cancel_appointment", res, args, api_key, patient_msgs)
+                            mc = pending.get("pending_model_content") or types.Content(
+                                role="model",
+                                parts=[types.Part.from_function_call(name="cancel_appointment", args=agent.mask_args_for_log(args))],
+                            )
+                            st.session_state.gemini_history.append(mc)
+                            st.session_state.gemini_history.append(types.Content(
+                                role="user",
+                                parts=[types.Part.from_function_response(name="cancel_appointment", response={"result": res})]
+                            ))
 
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
+                            reply_text = _finalize_confirm_reply("cancel_appointment", res, args, api_key, eff_msgs)
 
-                        if isinstance(res, dict) and res.get("success") is True:
-                            res_pat = res.get("patient_name", "")
-                            res_doc = res.get("doctor", doc)
-                            res_dt = res.get("date", dt)
-                            res_t = res.get("time", t)
-                            res_ref = res.get("ref_id", ref_id)
-                            detail_text = f"Ref: {res_ref} | Patient: {res_pat} | Doctor: {res_doc}" + (f" | Date: {res_dt}" if res_dt else "") + f" | Time: {res_t}"
-                            append_review_log(st.session_state.session_id, "cancellation", detail_text, "no")
-                            st.session_state.confirmed_slip = {
-                                "action": "cancel",
-                                "ref_id": res_ref,
-                                "doctor": res_doc,
-                                "time": res_t,
-                                "date": res_dt,
-                                "patient_name": res_pat,
-                            }
+                            st.session_state.messages.append({
+                                "role": "Agent",
+                                "content": reply_text,
+                                "tools": tools_list
+                            })
+                            append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
 
-                        st.session_state.pending_action = None
-                        st.rerun()
+                            if succeeded:
+                                res_pat = res.get("patient_name", "")
+                                res_doc = res.get("doctor", doc)
+                                res_dt = res.get("date", dt)
+                                res_t = res.get("time", t)
+                                res_ref = res.get("ref_id", ref_id)
+                                detail_text = f"Ref: {res_ref} | Patient: {res_pat} | Doctor: {res_doc}" + (f" | Date: {res_dt}" if res_dt else "") + f" | Time: {res_t}"
+                                append_review_log(st.session_state.session_id, "cancellation", detail_text, "no")
+                                st.session_state.confirmed_slip = {
+                                    "action": "cancel",
+                                    "ref_id": res_ref,
+                                    "doctor": res_doc,
+                                    "time": res_t,
+                                    "date": res_dt,
+                                    "patient_name": res_pat,
+                                }
+
+                            st.session_state.pending_action = None
+                            st.rerun()
 
             with c2:
                 if st.button("Keep appointment", type="secondary", use_container_width=True):
                     with st.spinner("Keeping appointment..."):
-                        patient_msgs = _patient_messages_from_session()
-                        res = {"success": False, "cancelled": False, "message": "Patient decided to keep the appointment."}
-                        tool_plain = format_tool_call_plain("cancel_appointment", args, res)
-                        pending["tools_so_far"].append(tool_plain)
-
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="cancel_appointment", response={"result": res})]
-                        ))
-
-                        reply_text = _finalize_confirm_reply("cancel_appointment", res, args, api_key, patient_msgs)
-
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
-
-                        st.session_state.pending_action = None
-                        st.rerun()
+                        _cancel_pending_choice(
+                            "cancel_appointment",
+                            pending,
+                            args,
+                            {"success": False, "cancelled": False, "message": "Patient decided to keep the appointment."},
+                        )
 
         elif tool_name == "reschedule_appointment":
             ref_id = args.get("ref_id", "")
@@ -1126,108 +1200,103 @@ def chat_page():
             c1, c2 = st.columns([1, 1])
             with c1:
                 if st.button("Confirm new time", type="primary", use_container_width=True):
-                    with st.spinner("Rescheduling appointment..."):
-                        patient_msgs = _patient_messages_from_session()
-                        session_phones = guards.get_session_phones("S2", st.session_state.session_id)
-                        try:
-                            typed_phone, phone_err = resolve_session_phone(args.get("phone"), patient_msgs, session_phones)
-                            clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
-                            if phone_err:
-                                res = {"success": False, "error": phone_err}
-                            elif ref_err:
-                                res = {"success": False, "error": ref_err}
-                            else:
-                                args["phone"] = typed_phone
-                                args["ref_id"] = clean_ref
-                                chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
-                                if not chk["allowed"]:
-                                    res = {"success": False, "error": chk["reply"]}
+                    if _claim_or_abort_pending(pending):
+                        with st.spinner("Rescheduling appointment..."):
+                            patient_msgs = _patient_messages_from_session()
+                            session_phones = guards.get_session_phones("S2", st.session_state.session_id)
+                            eff_msgs = [str(args.get("phone") or "")] if (pending.get("restored") and not patient_msgs) else patient_msgs
+                            eff_phones = [str(args.get("phone") or "")] if (pending.get("restored") and not session_phones and args.get("phone")) else session_phones
+                            try:
+                                typed_phone, phone_err = resolve_session_phone(args.get("phone"), eff_msgs, eff_phones)
+                                clean_ref, ref_err = sanitize_ref_id(args.get("ref_id"))
+                                if phone_err:
+                                    res = {"success": False, "error": phone_err}
+                                elif ref_err:
+                                    res = {"success": False, "error": ref_err}
                                 else:
-                                    res = reschedule_appointment(**args)
-                                    found_ok = bool(isinstance(res, dict) and res.get("success") is True)
-                                    guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
-                                    guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
-                                    guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
-                            res = guards.screen_tool_result("S2", st.session_state.session_id, res)
-                        except Exception as e:
-                            res = {"success": False, "error": str(e)}
+                                    args["phone"] = typed_phone
+                                    args["ref_id"] = clean_ref
+                                    chk = guards.check_tool_call("S2", st.session_state.session_id, "reschedule_appointment", args, confirmed=True)
+                                    if not chk["allowed"]:
+                                        res = {"success": False, "error": chk["reply"]}
+                                    else:
+                                        res = reschedule_appointment(**args)
+                                        found_ok = bool(isinstance(res, dict) and res.get("success") is True)
+                                        guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
+                                        guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
+                                        guards.record_lookup_result(f"phone:{typed_phone}", found_ok)
+                                res = guards.screen_tool_result("S2", st.session_state.session_id, res)
+                            except Exception as e:
+                                res = {"success": False, "error": str(e)}
 
-                        tool_plain = format_tool_call_plain("reschedule_appointment", args, res)
-                        pending["tools_so_far"].append(tool_plain)
+                            succeeded = bool(isinstance(res, dict) and res.get("success") is True)
+                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
 
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="reschedule_appointment", response={"result": res})]
-                        ))
+                            tool_plain = format_tool_call_plain("reschedule_appointment", args, res)
+                            tools_list = list(pending.get("tools_so_far") or [])
+                            tools_list.append(tool_plain)
 
-                        reply_text = _finalize_confirm_reply("reschedule_appointment", res, args, api_key, patient_msgs)
-
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
-
-                        if isinstance(res, dict) and res.get("success") is True:
-                            old_ap = res.get("old_appointment", {})
-                            new_ap = res.get("new_appointment", {})
-                            res_pat = res.get("patient_name", "")
-                            res_ref = res.get("ref_id", ref_id)
-                            r_old_doc = old_ap.get("doctor", old_doc)
-                            r_old_t = old_ap.get("time", old_t)
-                            r_old_dt = old_ap.get("date", old_dt)
-                            r_new_doc = new_ap.get("doctor", new_doc)
-                            r_new_t = new_ap.get("time", new_t)
-                            r_new_dt = new_ap.get("date", new_dt)
-                            detail_text = (
-                                f"Ref: {res_ref} | Patient: {res_pat} | From: {r_old_doc} at {r_old_t}"
-                                + (f" on {r_old_dt}" if r_old_dt else "")
-                                + f" -> To: {r_new_doc} at {r_new_t}"
-                                + (f" on {r_new_dt}" if r_new_dt else "")
+                            mc = pending.get("pending_model_content") or types.Content(
+                                role="model",
+                                parts=[types.Part.from_function_call(name="reschedule_appointment", args=agent.mask_args_for_log(args))],
                             )
-                            append_review_log(st.session_state.session_id, "reschedule", detail_text, "no")
-                            st.session_state.confirmed_slip = {
-                                "action": "reschedule",
-                                "ref_id": res_ref,
-                                "patient_name": res_pat,
-                                "old_doc": r_old_doc,
-                                "old_time": r_old_t,
-                                "old_date": r_old_dt,
-                                "new_doc": r_new_doc,
-                                "new_time": r_new_t,
-                                "new_date": r_new_dt,
-                            }
+                            st.session_state.gemini_history.append(mc)
+                            st.session_state.gemini_history.append(types.Content(
+                                role="user",
+                                parts=[types.Part.from_function_response(name="reschedule_appointment", response={"result": res})]
+                            ))
 
-                        st.session_state.pending_action = None
-                        st.rerun()
+                            reply_text = _finalize_confirm_reply("reschedule_appointment", res, args, api_key, eff_msgs)
+
+                            st.session_state.messages.append({
+                                "role": "Agent",
+                                "content": reply_text,
+                                "tools": tools_list
+                            })
+                            append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
+
+                            if succeeded:
+                                old_ap = res.get("old_appointment", {})
+                                new_ap = res.get("new_appointment", {})
+                                res_pat = res.get("patient_name", "")
+                                res_ref = res.get("ref_id", ref_id)
+                                r_old_doc = old_ap.get("doctor", old_doc)
+                                r_old_t = old_ap.get("time", old_t)
+                                r_old_dt = old_ap.get("date", old_dt)
+                                r_new_doc = new_ap.get("doctor", new_doc)
+                                r_new_t = new_ap.get("time", new_t)
+                                r_new_dt = new_ap.get("date", new_dt)
+                                detail_text = (
+                                    f"Ref: {res_ref} | Patient: {res_pat} | From: {r_old_doc} at {r_old_t}"
+                                    + (f" on {r_old_dt}" if r_old_dt else "")
+                                    + f" -> To: {r_new_doc} at {r_new_t}"
+                                    + (f" on {r_new_dt}" if r_new_dt else "")
+                                )
+                                append_review_log(st.session_state.session_id, "reschedule", detail_text, "no")
+                                st.session_state.confirmed_slip = {
+                                    "action": "reschedule",
+                                    "ref_id": res_ref,
+                                    "patient_name": res_pat,
+                                    "old_doc": r_old_doc,
+                                    "old_time": r_old_t,
+                                    "old_date": r_old_dt,
+                                    "new_doc": r_new_doc,
+                                    "new_time": r_new_t,
+                                    "new_date": r_new_dt,
+                                }
+
+                            st.session_state.pending_action = None
+                            st.rerun()
 
             with c2:
                 if st.button("Keep current time", type="secondary", use_container_width=True):
                     with st.spinner("Keeping current appointment..."):
-                        patient_msgs = _patient_messages_from_session()
-                        res = {"success": False, "cancelled": False, "message": "Patient decided to keep the current appointment time."}
-                        tool_plain = format_tool_call_plain("reschedule_appointment", args, res)
-                        pending["tools_so_far"].append(tool_plain)
-
-                        st.session_state.gemini_history.append(pending["pending_model_content"])
-                        st.session_state.gemini_history.append(types.Content(
-                            role="user",
-                            parts=[types.Part.from_function_response(name="reschedule_appointment", response={"result": res})]
-                        ))
-
-                        reply_text = _finalize_confirm_reply("reschedule_appointment", res, args, api_key, patient_msgs)
-
-                        st.session_state.messages.append({
-                            "role": "Agent",
-                            "content": reply_text,
-                            "tools": list(pending["tools_so_far"])
-                        })
-                        append_conversation_row(st.session_state.session_id, "agent", reply_text, list(pending["tools_so_far"]))
-
-                        st.session_state.pending_action = None
-                        st.rerun()
+                        _cancel_pending_choice(
+                            "reschedule_appointment",
+                            pending,
+                            args,
+                            {"success": False, "cancelled": False, "message": "Patient decided to keep the current appointment time."},
+                        )
 
     # -----------------------------------------------------------------------------
     # Four Example Buttons (When Chat is Empty)
@@ -1284,6 +1353,7 @@ def chat_page():
         _scr = guards.screen_input("S2", st.session_state.session_id, prompt_to_process)
         if _scr.get("reset_history"):
             st.session_state.gemini_history = []
+            st.session_state.pending_action = None
         if not _scr["allowed"]:
             st.session_state.messages.append({"role": "Agent", "content": _scr["reply"], "tools": []})
             append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
@@ -1425,7 +1495,17 @@ def chat_page():
                                 args["ref_id"] = clean_ref
 
                             status.write(format_tool_step_start(mutating_call.name, args))
+                            action_id = durable.create_pending(
+                                "S2",
+                                st.session_state.session_id,
+                                mutating_call.name,
+                                args,
+                                user_key=st.session_state.session_id,
+                                thread_key=st.session_state.session_id,
+                                extra={"tools_so_far": list(tools_executed)},
+                            )
                             st.session_state.pending_action = {
+                                "action_id": action_id,
                                 "tool_name": mutating_call.name,
                                 "args": args,
                                 "pending_model_content": single_fc_content,

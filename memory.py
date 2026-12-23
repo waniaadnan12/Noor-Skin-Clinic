@@ -602,6 +602,7 @@ def forget_user(
         "chat_deleted": 0,
         "urgent_withdrawn": 0,
         "conversations_deleted": 0,
+        "pending_deleted": 0,
     }
     try:
         with _db_lock:
@@ -615,6 +616,17 @@ def forget_user(
                 conn.commit()
     except sqlite3.Error:
         pass
+    except Exception:
+        pass
+
+    try:
+        import durable
+        durable_keys = {str(x) for x in (session_id, user_key, chat_key) if x}
+        if chat_key and user_key:
+            uid_short = str(user_key).split(":", 1)[-1]
+            durable_keys.add(f"{chat_key}:{uid_short}")
+            durable_keys.add(f"{chat_key}:{user_key}")
+        counts["pending_deleted"] = durable.delete_user_pending(durable_keys)
     except Exception:
         pass
 

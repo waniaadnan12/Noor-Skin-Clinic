@@ -2426,6 +2426,114 @@ def run_selftest():
         )
         print(f"Check 10 - appointment privacy & ref_id (phone+ref_id, uniform reply, old rows hidden): {'PASS' if c10_pass else 'FAIL'}")
 
+        # CHECK 11: durable pending confirmations (reopen readable, 2nd claim fails, expired blocked, args erased, forget-me deletes)
+        import durable as _durable
+        import sqlite3 as _sqlite3
+
+        orig_durable_env = os.environ.get("CLINIC_DURABLE_DB")
+        temp_durable = os.path.join(temp_dir, "durable_selftest.db")
+        try:
+            os.environ["CLINIC_DURABLE_DB"] = temp_durable
+            t_base = 1_700_000_000.0
+            aid1 = _durable.create_pending(
+                "S2",
+                "sess-dur-1",
+                "book_slot",
+                {"patient_name": "Dur Patient", "phone": "03001112222", "ref_id": "NSC-1234"},
+                user_key="sess-dur-1",
+                thread_key="sess-dur-1",
+                now=t_base,
+            )
+            reopened = _durable.get_latest_pending("S2", "sess-dur-1", now=t_base + 5)
+            reopen_ok = (
+                reopened is not None
+                and reopened.get("action_id") == aid1
+                and reopened.get("status") == "waiting"
+                and reopened.get("args", {}).get("patient_name") == "Dur Patient"
+            )
+            claim1_ok, claim1_row = _durable.claim_pending(aid1, owner_key="sess-dur-1", now=t_base + 10)
+            claim2_ok, claim2_row = _durable.claim_pending(aid1, owner_key="sess-dur-1", now=t_base + 11)
+            started_visible = _durable.get_latest_pending("S2", "sess-dur-1", now=t_base + 12)
+            _durable.finish_pending(aid1, "done", now=t_base + 15)
+
+            with _sqlite3.connect(temp_durable) as _c:
+                _row1 = _c.execute("SELECT status, args_json, extra_json FROM pending_actions WHERE action_id = ?", (aid1,)).fetchone()
+            erased_ok = (_row1 is not None and _row1[0] == "done" and _row1[1] == "" and _row1[2] == "")
+
+            aid2 = _durable.create_pending(
+                "S5",
+                "C1:1.1:U1",
+                "book_slot",
+                {"patient_name": "Expired Patient", "phone": "03009998888"},
+                user_key="slack:U1",
+                thread_key="C1:1.1",
+                now=t_base,
+            )
+            exp_claim_ok, exp_row = _durable.claim_pending(aid2, owner_key="C1:1.1:U1", now=t_base + 16 * 60)
+            with _sqlite3.connect(temp_durable) as _c:
+                _row2 = _c.execute("SELECT status, args_json FROM pending_actions WHERE action_id = ?", (aid2,)).fetchone()
+            expired_ok = (
+                (not exp_claim_ok)
+                and (exp_row or {}).get("status") == "expired"
+                and _row2 is not None
+                and _row2[0] == "expired"
+                and _row2[1] == ""
+            )
+
+            import guards as _guards
+            import memory as _memory
+            orig_g_log, orig_g_state = _guards.GUARD_LOG_FILE, _guards.GUARD_STATE_FILE
+            orig_g_conv, orig_g_urg = _guards.CONVERSATIONS_FILE, _guards.URGENT_FOLLOWUPS_FILE
+            orig_mem_db = _memory.MEMORY_DB_FILE
+            try:
+                _guards.GUARD_LOG_FILE = os.path.join(temp_dir, "g_log.csv")
+                _guards.GUARD_STATE_FILE = os.path.join(temp_dir, "g_state.json")
+                _guards.CONVERSATIONS_FILE = os.path.join(temp_dir, "g_conv.csv")
+                _guards.URGENT_FOLLOWUPS_FILE = os.path.join(temp_dir, "g_urg.csv")
+                _memory.MEMORY_DB_FILE = os.path.join(temp_dir, "mem_st.db")
+                aid3 = _durable.create_pending(
+                    "S5",
+                    "C9:9.9:U_FORGET",
+                    "book_slot",
+                    {"patient_name": "Forget Me Patient", "phone": "03007776666"},
+                    user_key="slack:U_FORGET",
+                    thread_key="C9:9.9",
+                    now=t_base,
+                )
+                scr_fg = _guards.screen_input(
+                    "S5",
+                    "U_FORGET",
+                    "forget me",
+                    ctx={"user_key": "slack:U_FORGET", "chat_key": "C9:9.9", "session_id": "U_FORGET"},
+                )
+                forget_pending_ok = (
+                    (not scr_fg.get("allowed"))
+                    and (scr_fg.get("guard") == "memory_forget")
+                    and (_durable.get_action(aid3) is None)
+                )
+            finally:
+                _guards.GUARD_LOG_FILE, _guards.GUARD_STATE_FILE = orig_g_log, orig_g_state
+                _guards.CONVERSATIONS_FILE, _guards.URGENT_FOLLOWUPS_FILE = orig_g_conv, orig_g_urg
+                _memory.MEMORY_DB_FILE = orig_mem_db
+
+            c11_pass = (
+                reopen_ok
+                and claim1_ok
+                and (claim1_row or {}).get("status") == "started"
+                and (not claim2_ok)
+                and (claim2_row or {}).get("status") == "started"
+                and (started_visible or {}).get("status") == "started"
+                and erased_ok
+                and expired_ok
+                and forget_pending_ok
+            )
+            print(f"Check 11 - durable pending confirmations (reopen, once-only, expiry, erase): {'PASS' if c11_pass else 'FAIL'}")
+        finally:
+            if orig_durable_env is not None:
+                os.environ["CLINIC_DURABLE_DB"] = orig_durable_env
+            else:
+                os.environ.pop("CLINIC_DURABLE_DB", None)
+
     finally:
         SLOTS_FILE = orig_slots
         APPOINTMENTS_FILE = orig_appts

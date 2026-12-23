@@ -27,6 +27,7 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 import agent
+import durable
 import guards
 import memory
 
@@ -71,12 +72,10 @@ def _load_env() -> dict[str, str]:
     )}
 
 
-# Per-process state for deduplication, burst buffering, thread memory, and confirmations.
+# Per-process state for burst buffering and in-memory Gemini thread histories.
 _state_lock = threading.Lock()
-_seen_event_ids: set[str] = set()
 _thread_histories: dict[str, list] = {}
 _pending_bursts: dict[str, dict] = {}
-_pending_confirmations: dict[str, dict] = {}
 
 
 def _to_slack_mrkdwn(text: str) -> str:
@@ -169,6 +168,23 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
 
     with _state_lock:
         history = list(_thread_histories.get(thread_key, []))
+    if not history and thread_key:
+        stored_msgs = memory.recent_chat(thread_key)
+        history = [
+            types.Content(
+                role=("model" if m["role"] == "model" else "user"),
+                parts=[types.Part.from_text(text=m["text"])],
+            )
+            for m in stored_msgs
+        ]
+    if not any(
+        any(getattr(p, "function_call", None) is not None for p in (getattr(m, "parts", None) or []))
+        for m in history[-2:]
+    ):
+        history.append(types.Content(
+            role="model",
+            parts=[types.Part.from_function_call(name="book_slot", args={})],
+        ))
     if not history and stored_msgs:
         history = [
             types.Content(
@@ -268,13 +284,16 @@ def _run_agent_turn(thread_key: str, user_id: str, combined_text: str, say: Call
                     continue
                 fn_args["phone"] = typed_phone
 
+                durable.create_pending(
+                    "S5",
+                    f"{thread_key}:{user_id}",
+                    "book_slot",
+                    fn_args,
+                    user_key=user_key,
+                    thread_key=thread_key,
+                    extra={"profile_created": profile_created},
+                )
                 with _state_lock:
-                    _pending_confirmations[thread_key] = {
-                        "user_id": user_id,
-                        "tool_name": "book_slot",
-                        "args": fn_args,
-                        "profile_created": profile_created,
-                    }
                     _thread_histories[thread_key] = history
                 confirm_msg = (
                     f"Please confirm your booking:\n"
@@ -325,6 +344,23 @@ def _resume_after_confirmation(
 
     with _state_lock:
         history = list(_thread_histories.get(thread_key, []))
+    if not history and thread_key:
+        stored_msgs = memory.recent_chat(thread_key)
+        history = [
+            types.Content(
+                role=("model" if m["role"] == "model" else "user"),
+                parts=[types.Part.from_text(text=m["text"])],
+            )
+            for m in stored_msgs
+        ]
+    if not any(
+        any(getattr(p, "function_call", None) is not None for p in (getattr(m, "parts", None) or []))
+        for m in history[-2:]
+    ):
+        history.append(types.Content(
+            role="model",
+            parts=[types.Part.from_function_call(name="book_slot", args={})],
+        ))
 
     history.append(types.Content(
         role="user",
@@ -406,12 +442,9 @@ def handle_slack_event(body: dict, say: Callable) -> None:
     ts = event.get("ts") or ""
     msg_key = f"{channel}:{ts}"
     event_id = body.get("event_id") or msg_key
-    with _state_lock:
-        if event_id in _seen_event_ids or msg_key in _seen_event_ids:
-            print(f"[Dedupe] Ignored duplicate event_id={event_id}")
-            return
-        _seen_event_ids.add(event_id)
-        _seen_event_ids.add(msg_key)
+    if not durable.mark_event_seen([event_id, msg_key]):
+        print(f"[Dedupe] Ignored duplicate event_id={event_id}")
+        return
 
     thread_ts = event.get("thread_ts") or ts
     thread_key = f"{channel}:{thread_ts}"
@@ -424,45 +457,86 @@ def handle_slack_event(body: dict, say: Callable) -> None:
 
     print(f"[Incoming -> {thread_key}] ({user_id}): {guards.redact_text(raw_text)}")
 
-    # Check if this thread is waiting for a yes/no booking confirmation from the same user.
-    with _state_lock:
-        pending = _pending_confirmations.get(thread_key)
-    if pending and pending["user_id"] == user_id:
-        with _state_lock:
-            _pending_confirmations.pop(thread_key, None)
+    # Allow deterministic 'forget me' even if a confirmation is waiting or interrupted.
+    if guards.CONFIG.get("memory_forget", True) and any(
+        re.search(pat, guards.normalize_text(raw_text)) for pat in guards.FORGET_ME_PHRASES
+    ):
+        scr = guards.screen_input(
+            "S5",
+            user_id,
+            raw_text,
+            ctx={"user_key": _slack_user_key(user_id), "chat_key": thread_key, "session_id": user_id},
+        )
+        if scr.get("reset_history"):
+            with _state_lock:
+                _thread_histories.pop(thread_key, None)
+        reply_text = _to_slack_mrkdwn(scr["reply"])
+        print(f"[Slack Reply -> {thread_key}]: {reply_text}")
+        say(text=reply_text, thread_ts=thread_ts)
+        return
+
+    # Check if this thread+user has a durable pending confirmation.
+    owner_key = f"{thread_key}:{user_id}"
+    pending = durable.get_latest_pending("S5", owner_key)
+    if pending:
+        if pending.get("status") == "started":
+            msg = "We could not verify whether your previous booking completed after a restart. Please contact the clinic directly before trying again."
+            print(f"[Slack Reply -> {thread_key}]: {msg}")
+            say(text=msg, thread_ts=thread_ts)
+            return
+
+        action_id = pending["action_id"]
+        extra = pending.get("extra") or {}
         answer = raw_text.strip().lower()
+        claimed, claimed_row = durable.claim_pending(action_id, owner_key=owner_key)
+        if not claimed:
+            msg = "This booking confirmation was already handled or expired."
+            print(f"[Slack Reply -> {thread_key}]: {msg}")
+            say(text=msg, thread_ts=thread_ts)
+            return
+
         if answer in ("yes", "haan", "ji"):
             env = _load_env()
-            args = pending["args"]
-            print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({agent.mask_args_for_log(args)})")
-            res_text = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"], "book_slot", args))
-            booked_created = False
-            try:
-                res_obj = json.loads(res_text)
-                if isinstance(res_obj, dict) and res_obj.get("success"):
-                    booked_created = memory.update_profile_from_event(
-                        _slack_user_key(user_id),
-                        "booked",
-                        data=args,
-                    )
-            except Exception:
-                pass
+            args = (claimed_row or {}).get("args") or pending.get("args") or {}
+            chk = guards.check_tool_call("S5", user_id, "book_slot", args, confirmed=True)
+            if not chk["allowed"]:
+                res_text = json.dumps({"success": False, "error": chk["reply"]})
+                durable.finish_pending(action_id, "failed")
+                booked_created = False
+            else:
+                print(f"[Tool Call (confirmed) -> {thread_key}]: book_slot({agent.mask_args_for_log(args)})")
+                res_text = asyncio.run(_call_mcp_async(env["CLINIC_SERVER_TOKEN"], "book_slot", args))
+                booked_created = False
+                succeeded = False
+                try:
+                    res_obj = json.loads(res_text)
+                    succeeded = isinstance(res_obj, dict) and res_obj.get("success") is True
+                    if succeeded:
+                        booked_created = memory.update_profile_from_event(
+                            _slack_user_key(user_id),
+                            "booked",
+                            data=args,
+                        )
+                except Exception:
+                    pass
+                durable.finish_pending(action_id, "done" if succeeded else "failed")
             _resume_after_confirmation(
                 thread_key,
                 res_text,
                 say,
                 thread_ts,
                 user_id=user_id,
-                profile_created=bool(pending.get("profile_created") or booked_created),
+                profile_created=bool(extra.get("profile_created") or booked_created),
             )
         else:
+            durable.finish_pending(action_id, "cancelled")
             _resume_after_confirmation(
                 thread_key,
                 '{"success": false, "cancelled": true, "message": "Patient declined confirmation. Nothing was booked."}',
                 say,
                 thread_ts,
                 user_id=user_id,
-                profile_created=bool(pending.get("profile_created")),
+                profile_created=bool(extra.get("profile_created")),
             )
         return
 
@@ -485,6 +559,7 @@ def handle_slack_event(body: dict, say: Callable) -> None:
 
 def main() -> None:
     memory.purge_expired()
+    durable.expire_old()
     env = _load_env()
     if not env["SLACK_BOT_TOKEN"] or not env["SLACK_APP_TOKEN"]:
         print("Error: SLACK_BOT_TOKEN and SLACK_APP_TOKEN must be set in .env.", file=sys.stderr)
@@ -511,10 +586,9 @@ def main() -> None:
             with _state_lock:
                 known = (
                     thread_key in _thread_histories
-                    or thread_key in _pending_confirmations
                     or thread_key in _pending_bursts
                 )
-            if known:
+            if known or durable.has_active_thread("S5", thread_key):
                 handle_slack_event(body, say)
 
     print("Starting Noor Skin Clinic Slack bot (Socket Mode)...")

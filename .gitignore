@@ -34,5 +34,8 @@ clinic_docs_staff/
 memory.db
 memory.db-wal
 memory.db-shm
+durable.db
+durable.db-wal
+durable.db-shm
 
 .agents/ 
