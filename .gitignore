@@ -39,3 +39,4 @@ durable.db-wal
 durable.db-shm
 
 .agents/ 
+*.bak

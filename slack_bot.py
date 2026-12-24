@@ -33,7 +33,7 @@ import memory
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(BASE_DIR, ".env")
-MCP_HTTP_URL = "http://127.0.0.1:8765/mcp"
+MCP_HTTP_URL = os.getenv("MCP_HTTP_URL", "http://127.0.0.1:8765/mcp")
 BURST_WAIT_SECONDS = 3.0
 
 def _build_slack_channel_rules(tool_names: set[str]) -> str:

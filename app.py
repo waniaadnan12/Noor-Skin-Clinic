@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import time
 import csv
 import html
 import base64
@@ -16,6 +17,13 @@ from clinic_theme import CUSTOM_CSS
 # -----------------------------------------------------------------------------
 # Configuration and API Key Handling
 # -----------------------------------------------------------------------------
+# Ensure clinic timezone in UTC cloud containers before loading env or date logic
+os.environ["TZ"] = "Asia/Karachi"
+try:
+    time.tzset()
+except Exception:
+    pass
+
 load_dotenv()
 
 st.set_page_config(
