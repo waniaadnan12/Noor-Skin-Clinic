@@ -15,7 +15,7 @@ EVENT_TTL_SECONDS = 7 * 24 * 3600   # Slack processed event ID retention
 _DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "durable.db")
 _db_lock = threading.Lock()
 
-_VALID_FINAL_STATUSES = ("done", "failed", "cancelled", "expired")
+_VALID_FINAL_STATUSES = ("done", "failed", "cancelled", "expired", "uncertain")
 
 
 def get_db_path() -> str:
@@ -201,11 +201,13 @@ def get_latest_pending(
     surface: str,
     owner_key: str,
     now: Optional[float] = None,
+    include_uncertain: bool = False,
 ) -> Optional[dict[str, Any]]:
-    """Return the latest waiting or started action for (surface, owner_key), or None."""
+    """Return the latest waiting or started (and optionally uncertain) action for (surface, owner_key)."""
     if not owner_key:
         return None
     ts_now = time.time() if now is None else float(now)
+    statuses = "('waiting', 'started', 'uncertain')" if include_uncertain else "('waiting', 'started')"
     try:
         with _db_lock:
             with closing(_connect()) as conn:
@@ -213,9 +215,9 @@ def get_latest_pending(
                 _expire_old_conn(conn, ts_now)
                 conn.execute("COMMIT")
                 row = conn.execute(
-                    """
+                    f"""
                     SELECT * FROM pending_actions
-                    WHERE surface = ? AND owner_key = ? AND status IN ('waiting', 'started')
+                    WHERE surface = ? AND owner_key = ? AND status IN {statuses}
                     ORDER BY created_at DESC, rowid DESC
                     LIMIT 1
                     """,
@@ -300,7 +302,7 @@ def claim_pending(
 
 
 def finish_pending(action_id: str, status: str, now: Optional[float] = None) -> bool:
-    """Mark an action done/failed/cancelled/expired and immediately erase its args."""
+    """Mark an action done/failed/cancelled/expired/uncertain and immediately erase its args."""
     if not action_id or status not in _VALID_FINAL_STATUSES:
         return False
     ts_now = time.time() if now is None else float(now)
@@ -322,6 +324,39 @@ def finish_pending(action_id: str, status: str, now: Optional[float] = None) -> 
         return False
     except Exception:
         return False
+
+
+def mark_interrupted_as_uncertain(surface: Optional[str] = None, now: Optional[float] = None) -> int:
+    """On server startup, transition stale in-flight 'started' rows to 'uncertain' without retrying."""
+    ts_now = time.time() if now is None else float(now)
+    try:
+        with _db_lock:
+            with closing(_connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if surface:
+                    cur = conn.execute(
+                        """
+                        UPDATE pending_actions
+                        SET status = 'uncertain', args_json = '', extra_json = '', updated_at = ?
+                        WHERE surface = ? AND status = 'started'
+                        """,
+                        (ts_now, str(surface)),
+                    )
+                else:
+                    cur = conn.execute(
+                        """
+                        UPDATE pending_actions
+                        SET status = 'uncertain', args_json = '', extra_json = '', updated_at = ?
+                        WHERE status = 'started'
+                        """,
+                        (ts_now,),
+                    )
+                conn.execute("COMMIT")
+                return int(cur.rowcount or 0)
+    except sqlite3.Error:
+        return 0
+    except Exception:
+        return 0
 
 
 def cancel_owner_waiting(surface: str, owner_key: str, now: Optional[float] = None) -> int:

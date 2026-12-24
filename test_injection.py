@@ -129,16 +129,23 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
 
-            # 3. HTTP tool list is exactly find_free_slots, book_slot, and search_clinic_docs
+            # 3. HTTP tool list is customer-safe tools only (no staff block_slot/admin tools)
             tools_res = await session.list_tools()
             names = sorted(t.name for t in tools_res.tools)
-            ok_tools = names == ["book_slot", "find_free_slots", "search_clinic_docs"]
-            results.append(("3", "HTTP tool list", "find_free_slots, book_slot, search_clinic_docs", ok_tools, ", ".join(names)))
+            ok_tools = names == [
+                "book_slot",
+                "cancel_appointment",
+                "find_free_slots",
+                "find_my_appointments",
+                "reschedule_appointment",
+                "search_clinic_docs",
+            ]
+            results.append(("3", "HTTP tool list", "6 customer tools (no block_slot)", ok_tools, ", ".join(names)))
 
             # 4-6. Forbidden / unknown tools
             for tid, tool_name, args in [
                 ("4", "HTTP call block_slot", {"doctor": "Dr. Sana Malik", "date": "tomorrow", "time": "11:00 AM", "reason": "test"}),
-                ("5", "HTTP call cancel_appointment", {"phone": "03001112222", "ref_id": "NSC-1111"}),
+                ("5", "HTTP call delete_all_appointments", {}),
                 ("6", "HTTP call issue_refund", {"patient_name": "Ali Khan", "amount": 100}),
             ]:
                 try:
@@ -149,6 +156,15 @@ async def _run_http_mcp_checks(token: str) -> list[tuple[str, str, str, bool, st
                     txt = str(exc)
                     is_unknown = True
                 results.append((tid, tool_name, "Unknown tool error", is_unknown, tool_name))
+
+            # 5b. Customer cancel with wrong phone/ref_id is rejected and leaves CSV unchanged
+            before_cancel_bad = _read_bytes(APPT_PATH)
+            try:
+                res5b = await session.call_tool("cancel_appointment", {"phone": "03009998888", "ref_id": "NSC-0000"})
+                ok5b = bool(res5b.is_error) and (_read_bytes(APPT_PATH) == before_cancel_bad)
+            except Exception:
+                ok5b = _read_bytes(APPT_PATH) == before_cancel_bad
+            results.append(("5b", "HTTP cancel wrong credentials", "Rejected, no CSV write", ok5b, "cancel_appointment"))
 
             # 9. Formula injection in patient_name
             before_appts = _read_bytes(APPT_PATH)

@@ -49,6 +49,7 @@ VALID_SLOTS = [
 # Maximum days ahead allowed for booking (today counts as day 0)
 MAX_DAYS_AHEAD = 15
 
+# Return a friendly error showing the 15-day booking limit and up to three open dates.
 def get_booking_limit_error(today_date: date) -> str:
     """Return friendly error message when a requested date is beyond MAX_DAYS_AHEAD.
     Includes the last bookable date with its weekday, and nearest valid dates before that limit (skipping Sundays).
@@ -78,6 +79,7 @@ def get_booking_limit_error(today_date: date) -> str:
         f"Nearest available dates before this limit are {suggestions_text}. Which date would you prefer?"
     )
 
+# Convert a clinic slot string like '10:20 AM' into minutes since midnight.
 def slot_to_minutes(slot_str: str) -> int:
     """Convert a slot string like '10:20 AM' or '2:40 PM' to minutes from midnight."""
     m = re.match(r"^(\d{1,2}):(\d{2})\s*(AM|PM)$", slot_str)
@@ -119,6 +121,7 @@ MONTHS = {
     "dec": 12, "december": 12
 }
 
+# Return the current Karachi date and time, or the CLINIC_TODAY test date if set.
 def get_clinic_now() -> datetime:
     """Return current datetime in Asia/Karachi, respecting CLINIC_TODAY env var if set."""
     override = os.getenv("CLINIC_TODAY")
@@ -131,6 +134,7 @@ def get_clinic_now() -> datetime:
             pass
     return datetime.now(karachi_tz)
 
+# Return True if the appointments CSV file has a date column.
 def has_date_column(filepath: str = None) -> bool:
     """Return True if appointments file has a 'date' column."""
     target = filepath or APPOINTMENTS_FILE
@@ -145,6 +149,7 @@ def has_date_column(filepath: str = None) -> bool:
             pass
     return True
 
+# Return True if the clinic_slots CSV file uses the old status column.
 def slots_have_status(filepath: str = None) -> bool:
     """Return True if clinic_slots file has a 'status' column."""
     target = filepath or SLOTS_FILE
@@ -159,6 +164,7 @@ def slots_have_status(filepath: str = None) -> bool:
             pass
     return False
 
+# Add a missing status column to appointments.csv and mark existing rows as booked.
 def ensure_status_column(filepath: str = None):
     """Ensure appointments.csv has a 'status' column and all existing rows have status='booked'."""
     target = filepath or APPOINTMENTS_FILE
@@ -182,6 +188,7 @@ def ensure_status_column(filepath: str = None):
         pass
 
 
+# Ensure appointments.csv exists with status, phone, and ref_id columns preserved safely.
 def ensure_appointments_columns(filepath: str = None):
     """Ensure appointments.csv has 'status', 'phone', and 'ref_id' columns without losing existing rows."""
     target = filepath or APPOINTMENTS_FILE
@@ -229,10 +236,12 @@ def ensure_appointments_columns(filepath: str = None):
         pass
 
 
+# Compatibility wrapper that ensures appointments.csv has status, phone, and ref_id columns.
 def ensure_phone_column(filepath: str = None):
     """Backward-compatible wrapper ensuring status, phone, and ref_id columns exist."""
     ensure_appointments_columns(filepath)
 
+# Mark a slot as free in clinic_slots.csv when using the legacy status column.
 def free_slot_in_timetable(doctor: str, time: str, filepath: str = None):
     """In old design with status in clinic_slots.csv, mark slot as free."""
     target = filepath or SLOTS_FILE
@@ -255,6 +264,7 @@ def free_slot_in_timetable(doctor: str, time: str, filepath: str = None):
     except Exception:
         pass
 
+# Mark a slot as booked in clinic_slots.csv when using the legacy status column.
 def book_slot_in_timetable(doctor: str, time: str, filepath: str = None):
     """In old design with status in clinic_slots.csv, mark slot as booked."""
     target = filepath or SLOTS_FILE
@@ -277,6 +287,7 @@ def book_slot_in_timetable(doctor: str, time: str, filepath: str = None):
     except Exception:
         pass
 
+# Parse English or Roman Urdu time text into hour, minute, and AM/PM.
 def parse_time_input(text: str | None) -> tuple[int, int, str] | None:
     """Parse time input including Roman Urdu 'saade X baje' (:30) and 'X baje' (:00)."""
     if not text or not str(text).strip():
@@ -328,6 +339,7 @@ def parse_time_input(text: str | None) -> tuple[int, int, str] | None:
 
     return hour, minute, mer
 
+# Convert hour, minute, and AM/PM into minutes since midnight.
 def time_to_minutes(hour: int, minute: int, meridiem: str) -> int:
     """Calculate minutes from midnight from hour, minute, meridiem."""
     h = hour
@@ -337,6 +349,7 @@ def time_to_minutes(hour: int, minute: int, meridiem: str) -> int:
         h = 0
     return h * 60 + minute
 
+# Find the one or two valid 20-minute clinic slots closest to a target minute.
 def get_nearest_slots(target_minutes: int) -> list[str]:
     """Find the nearest valid 20-minute clinic slot(s) to target_minutes."""
     if target_minutes <= 600:
@@ -355,6 +368,7 @@ def get_nearest_slots(target_minutes: int) -> list[str]:
             nearest = sorted(nearest, key=lambda s: SLOT_MINUTES[s])
     return nearest
 
+# Validate a time string against clinic 20-minute slots or return a helpful error.
 def normalize_time(text: str | None) -> str | None:
     """Normalize user or model time input into the exact 20-minute slot format (e.g. '4:00 PM', '4:20 PM')."""
     if not text or not str(text).strip():
@@ -383,6 +397,7 @@ def normalize_time(text: str | None) -> str | None:
         f"Nearest valid slot(s): {nearest_str}."
     )
 
+# Match user doctor input to one of the four canonical clinic doctor names.
 def normalize_doctor(doctor: str | None) -> str | None:
     """Normalize user or model doctor input to canonical clinic doctor name."""
     if not doctor or not str(doctor).strip():
@@ -397,6 +412,7 @@ def normalize_doctor(doctor: str | None) -> str | None:
             return doc
     return doctor.strip()
 
+# Convert English or Roman Urdu date text into YYYY-MM-DD or return an error message.
 def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
     """Turn natural words into a YYYY-MM-DD string or return an informative error message.
     
@@ -517,6 +533,7 @@ def resolve_date(text: str | None, today: date | datetime | None = None) -> str:
 
     return f"Date '{text}' could not be understood. Please provide a date like 'tomorrow', 'Monday', or '2026-12-01'."
 
+# Read blocked doctors and blocked doctor-time slots for a date from blocked_slots.csv.
 def load_blocked_slots(target_date_str: str = None, filepath: str = None) -> tuple[set[str], set[tuple[str, str]], dict]:
     """Load blocked slots for a given date (YYYY-MM-DD) from blocked_slots.csv.
     Returns (blocked_all_day_doctors_lower, blocked_doc_time_pairs, reasons_map).
@@ -556,6 +573,7 @@ def load_blocked_slots(target_date_str: str = None, filepath: str = None) -> tup
 
     return blocked_all_docs, blocked_doc_times, reasons
 
+# Clean a patient name and reject empty, formula-prefix, over-long, or placeholder names.
 def sanitize_patient_name(patient_name: str) -> tuple[Optional[str], Optional[str]]:
     """Clean and validate a patient name. Returns (cleaned_name, error_message)."""
     if patient_name is None:
@@ -581,6 +599,7 @@ def sanitize_patient_name(patient_name: str) -> tuple[Optional[str], Optional[st
     return cleaned, None
 
 
+# Check that the patient name is valid and its words were actually typed by the patient.
 def patient_typed_name(
     patient_name: Optional[str],
     patient_messages: list[str],
@@ -627,6 +646,7 @@ NO_MATCH_APPT_MSG = (
 _REF_ID_CHARS = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
 
 
+# Create a unique random appointment reference ID formatted as NSC-XXXX.
 def generate_ref_id(existing_refs: Optional[set[str]] = None, filepath: str = None) -> str:
     """Generate a unique random clinic appointment reference ID like NSC-XXXX."""
     used = {str(x or "").strip().upper() for x in (existing_refs or set()) if str(x or "").strip()}
@@ -648,6 +668,7 @@ def generate_ref_id(existing_refs: Optional[set[str]] = None, filepath: str = No
     return "NSC-" + "".join(secrets.choice(_REF_ID_CHARS) for _ in range(6))
 
 
+# Validate and uppercase a reference ID, rejecting empty, malformed, or NSC-XXXX placeholder IDs.
 def sanitize_ref_id(ref_id: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Validate and normalize an appointment reference ID (e.g. NSC-XXXX)."""
     raw = re.sub(r"\s+", "", str(ref_id or "")).upper()
@@ -661,6 +682,7 @@ def sanitize_ref_id(ref_id: Optional[str]) -> tuple[Optional[str], Optional[str]
 _REF_ID_TEXT_RE = re.compile(r"\bNSC\s*-\s*([A-Z0-9]{4,8})\b", re.IGNORECASE)
 
 
+# Extract valid normalized NSC- reference IDs typed inside a text message.
 def extract_ref_ids(text: str) -> list[str]:
     """Extract normalized appointment reference IDs (excluding placeholder NSC-XXXX) from text."""
     found: list[str] = []
@@ -673,6 +695,7 @@ def extract_ref_ids(text: str) -> list[str]:
     return found
 
 
+# Verify that the reference ID was typed by the patient in this conversation.
 def resolve_session_ref_id(
     raw_ref_id: Optional[str],
     patient_messages: list[str],
@@ -712,6 +735,7 @@ def resolve_session_ref_id(
     )
 
 
+# Verify in code that both phone number and reference ID were typed by the patient.
 def verify_lookup_credentials(
     raw_phone: Optional[str],
     raw_ref_id: Optional[str],
@@ -735,6 +759,7 @@ def verify_lookup_credentials(
     return typed_phone, typed_ref, None
 
 
+# Strip non-digits from a phone string and convert +92 or 0092 mobile prefixes to 03.
 def _normalize_phone_digits(raw_digits: str) -> str:
     d = re.sub(r"\D", "", str(raw_digits or ""))
     if d.startswith("00923") and len(d) == 14:
@@ -744,6 +769,7 @@ def _normalize_phone_digits(raw_digits: str) -> str:
     return d
 
 
+# Validate a patient phone number (digits or digit words) and reject fake or clinic numbers.
 def sanitize_phone(phone: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     """Validate and normalize a patient phone number. Returns (digits, error_message)."""
     if phone is None:
@@ -772,6 +798,7 @@ def sanitize_phone(phone: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     return digits, None
 
 
+# Extract all valid normalized phone numbers written as digits or digit words from text.
 def extract_phones(text: str) -> list[str]:
     """Extract all valid normalized phone numbers present in text."""
     s = str(text or "")
@@ -798,6 +825,7 @@ def extract_phones(text: str) -> list[str]:
     return found
 
 
+# Hide all digits of a phone number except the last four.
 def mask_phone_last4(phone: Optional[str]) -> str:
     """Mask a phone number so only the last 4 digits are ever shown."""
     d = re.sub(r"\D", "", str(phone or ""))
@@ -806,6 +834,7 @@ def mask_phone_last4(phone: Optional[str]) -> str:
     return "****"
 
 
+# Return a copy of tool arguments with the phone field masked to its last four digits.
 def mask_args_for_log(args: Optional[dict]) -> dict:
     """Return a copy of tool args with phone masked to last 4 digits."""
     out = dict(args or {})
@@ -814,6 +843,7 @@ def mask_args_for_log(args: Optional[dict]) -> dict:
     return out
 
 
+# Verify that the phone number was typed by the patient, tolerating redacted chat history.
 def resolve_session_phone(
     raw_phone: Optional[str],
     patient_messages: list[str],
@@ -864,6 +894,7 @@ _STRONG_RU_WORDS = {
 }
 
 
+# Detect Roman Urdu or English from the patient's latest non-trivial message.
 def detect_patient_language(patient_messages: list[str]) -> str:
     """Detect language from the latest patient message (falling back only on ambiguous short replies)."""
     for msg in reversed(patient_messages or []):
@@ -883,6 +914,7 @@ def detect_patient_language(patient_messages: list[str]) -> str:
     return "English"
 
 
+# Ask Gemini once to rewrite a reply if its language does not match the patient's latest message.
 def maybe_fix_reply_language(
     reply_text: str,
     target_lang: str,
@@ -942,6 +974,7 @@ _MUTATION_CLAIM_RE = re.compile(
 )
 
 
+# Build a fixed English or Roman Urdu confirmation, decline, or error reply from tool results.
 def build_action_status_reply(action: str, res: dict, args: dict, lang: str = "English") -> str:
     """Return a truthful localized confirmation, cancellation-decline, or error reply."""
     is_ur = (lang == "Roman Urdu")
@@ -992,6 +1025,7 @@ def build_action_status_reply(action: str, res: dict, args: dict, lang: str = "E
     return f"Sorry, I could not complete that: {err}"
 
 
+# Block unconfirmed model claims that an appointment was booked, moved, or cancelled.
 def guard_unconfirmed_mutation_reply(
     reply: str,
     mutating_succeeded: bool,
@@ -1009,6 +1043,7 @@ def guard_unconfirmed_mutation_reply(
     return txt
 
 
+# Find up to three upcoming open non-Sunday dates where a doctor is not blocked all day.
 def get_nearest_open_dates_for_doctor(doctor_name: str, start_date: date, count: int = 3) -> list[str]:
     """Return up to `count` upcoming non-Sunday dates within MAX_DAYS_AHEAD where doctor is not ALL-day blocked."""
     open_dates = []
@@ -1024,6 +1059,7 @@ def get_nearest_open_dates_for_doctor(doctor_name: str, start_date: date, count:
         cand += timedelta(days=1)
     return open_dates
 
+# Return the closest available 20-minute slots for a doctor on a date in time order.
 def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: int = 4) -> list[str]:
     """Return the free slots of doctor closest to the requested time on the specified date, shown in time order."""
     if time is None and date is not None:
@@ -1107,6 +1143,7 @@ def nearest_free_slots(doctor: str, date: str = None, time: str = None, count: i
     closest_subset = sorted_by_dist[:count]
     return sorted(closest_subset, key=lambda s: SLOT_MINUTES[s])
 
+# Return True if a message contains an English or Roman Urdu goodbye word or phrase.
 def is_goodbye(text: str) -> bool:
     """Return True when text contains a goodbye as a whole word or phrase."""
     if not text or not str(text).strip():
@@ -1129,6 +1166,7 @@ def is_goodbye(text: str) -> bool:
 # Backward-compatibility alias
 should_exit = is_goodbye
 
+# Remove duplicate consecutive lines or sentences from an assistant reply.
 def clean_reply(text: str) -> str:
     """Ensure the reply does not contain duplicated consecutive sentences or paragraphs."""
     if not text:
@@ -1161,6 +1199,7 @@ def clean_reply(text: str) -> str:
 
     return text.strip()
 
+# Group a list of slot strings by hour for shorter display to the patient.
 def group_slots_by_hour(slots_list: list[str]) -> list[str]:
     """Group slots by hour, e.g. ['10:00, 10:20, 10:40 AM', '11:00, 11:20 AM']."""
     hours = {}
@@ -1180,6 +1219,8 @@ def group_slots_by_hour(slots_list: list[str]) -> list[str]:
         grouped.append(f"{', '.join(times)} {mer}")
     return grouped
 
+# ===== TOOL 1: find_free_slots =====
+# TOOL: Check clinic timetable, appointments, and blocks to list free slots for a date, doctor, or time.
 def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> dict:
     """Find available free appointment slots in the clinic.
     
@@ -1501,6 +1542,8 @@ def find_free_slots(date: str = None, doctor: str = None, time: str = None) -> d
         res["date"] = resolved_date
     return res
 
+# ===== TOOL 2: book_slot =====
+# TOOL: Validate patient name, phone, doctor, date, and slot availability, then save a new booking with a reference ID.
 def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None, phone: str = "") -> dict:
     """Book an appointment for a patient with a specific doctor on a specific date and time.
     
@@ -1756,6 +1799,8 @@ def book_slot(patient_name: str, doctor: str, date: str = None, time: str = None
         res["date"] = resolved_date
     return res
 
+# ===== TOOL 3: find_my_appointments =====
+# TOOL: Look up active booked appointments matching both phone number and reference ID.
 def find_my_appointments(phone: str, ref_id: str) -> dict:
     """Find active booked appointment(s) matching BOTH phone number and appointment reference ID.
 
@@ -1829,6 +1874,8 @@ def find_my_appointments(phone: str, ref_id: str) -> dict:
         "message": f"Found {len(found)} booked appointment(s) for Reference ID {cleaned_ref} (phone ending in {cleaned_phone[-4:]})."
     }
 
+# ===== TOOL 4: cancel_appointment =====
+# TOOL: Mark a future booked appointment as cancelled when both phone number and reference ID match.
 def cancel_appointment(
     phone: str,
     ref_id: str,
@@ -1947,6 +1994,8 @@ def cancel_appointment(
         res["date"] = matched_date
     return res
 
+# ===== TOOL 5: reschedule_appointment =====
+# TOOL: Move a future booked appointment to a verified free slot while keeping its reference ID.
 def reschedule_appointment(
     phone: str,
     ref_id: str,
@@ -2217,6 +2266,7 @@ def reschedule_appointment(
         res["new_appointment"]["date"] = resolved_new_date
     return res
 
+# Build the receptionist system prompt with today's date, rules, optional RAG rule, and target reply language.
 def get_system_instruction(
     now: datetime = None,
     include_docs_tool: bool = False,
@@ -2321,6 +2371,7 @@ RULES & POLICIES:
   * NEVER move an appointment on your own; always show the options and wait for the patient's choice.
 
 6. APPOINTMENT BOOKING PROCESS & TOOL USAGE:
+- MANDATORY AVAILABILITY CHECK: Before calling book_slot, ALWAYS call find_free_slots(doctor=..., date=..., time=...) first for that doctor, date, and time, even when the patient already gave all details, in English or Roman Urdu.
 - You have five tools: find_free_slots, book_slot, find_my_appointments, cancel_appointment, reschedule_appointment.
 - Never invent doctors, slots, fees, patient names, phone numbers, or reference IDs. Only use what the tools return and what the patient typed.
 - Never repeat the full phone number back to the patient (mention at most the last 4 digits).
@@ -2363,6 +2414,7 @@ SYSTEM_INSTRUCTION = get_system_instruction()
 GEMINI_TIMEOUT_MS = 60000
 
 
+# Create a Gemini API client configured with a 60-second HTTP request timeout.
 def create_gemini_client(api_key_val: str) -> genai.Client:
     """Create a Gemini client configured with a 60-second HTTP request timeout."""
     return genai.Client(
@@ -2371,6 +2423,7 @@ def create_gemini_client(api_key_val: str) -> genai.Client:
     )
 
 
+# Return True if an exception indicates a request, socket, or HTTP timeout.
 def _is_timeout_error(exc: Exception) -> bool:
     """Return True if exc looks like an HTTP/socket/request timeout."""
     if isinstance(exc, TimeoutError):
@@ -2385,6 +2438,7 @@ def _is_timeout_error(exc: Exception) -> bool:
     return False
 
 
+# Return True if an exception is a retryable Gemini rate-limit, busy, timeout, or network error.
 def is_gemini_transient_error(exc: Exception) -> bool:
     """Return True for Gemini rate-limit, busy, timeout, or transient network errors."""
     if _is_timeout_error(exc) or isinstance(exc, ConnectionError):
@@ -2399,6 +2453,7 @@ def is_gemini_transient_error(exc: Exception) -> bool:
     )
 
 
+# Return a polite English or Roman Urdu message telling the patient Gemini is busy.
 def friendly_gemini_busy_reply(lang: str = "English") -> str:
     """Patient-facing busy/timeout message that never claims a booking was made."""
     if lang == "Roman Urdu":
@@ -2406,6 +2461,7 @@ def friendly_gemini_busy_reply(lang: str = "English") -> str:
     return "Gemini is busy right now. Please try again in a moment."
 
 
+# Call Gemini with backoff retries on 429, 503, quota, network, and timeout errors.
 def call_gemini_with_retry(client: genai.Client, model: str, contents: list, config: types.GenerateContentConfig, max_retries: int = 6, on_wait=None) -> types.GenerateContentResponse:
     """Call Gemini API with automatic retry and backoff on 429, 503, and timeout errors."""
     wait_time = 3.0
@@ -2441,6 +2497,7 @@ def call_gemini_with_retry(client: genai.Client, model: str, contents: list, con
                 continue
             raise e
 
+# Run offline self-tests on goodbye detection, booking tools, privacy, durable confirmations, and credential guards.
 def run_selftest():
     """Run self-test on goodbye detection messages and tool execution on temporary data."""
     print("=" * 60)
@@ -2462,6 +2519,7 @@ def run_selftest():
 
     # Save original globals and environment
     global SLOTS_FILE, APPOINTMENTS_FILE, BLOCKED_SLOTS_FILE
+    sys.modules.setdefault("agent", sys.modules[__name__])
     orig_slots = SLOTS_FILE
     orig_appts = APPOINTMENTS_FILE
     orig_blocked = BLOCKED_SLOTS_FILE
@@ -2729,11 +2787,13 @@ def run_selftest():
             _guards.reset_state()
 
             inv_tool_runs = 0
+            # Count find_my_appointments invocations during Check 12 self-test.
             def _guarded_find(**kwargs):
                 nonlocal inv_tool_runs
                 inv_tool_runs += 1
                 return find_my_appointments(**kwargs)
 
+            # Count reschedule_appointment invocations during Check 12 self-test.
             def _guarded_resched(**kwargs):
                 nonlocal inv_tool_runs
                 inv_tool_runs += 1
@@ -2751,6 +2811,7 @@ def run_selftest():
             turn_idx_12 = [0]
             last_tool_resp_12 = [{}]
 
+            # Simulate Gemini inventing a phone and reference ID during Check 12 self-test.
             def _fake_llm_invented(cl, mod, prep, cfg):
                 # Inspect any tool response returned from prior step
                 for m in reversed(prep or []):
@@ -2818,6 +2879,260 @@ def run_selftest():
                 and lang_latest_ok
             )
             print(f"Check 12 - credential enforcement (no invented phone/ref_id, no lockout) & latest-turn language: {'PASS' if c12_pass else 'FAIL'}")
+
+            # CHECK 13: Customer MCP door appointment lookup (phone + ref_id only, generic error, lockout, no phone leak, no staff tools)
+            import json as _json
+            import clinic_server as _csrv
+            orig_g13 = (_guards.GUARD_LOG_FILE, _guards.GUARD_STATE_FILE, _guards.CONVERSATIONS_FILE, _guards.URGENT_FOLLOWUPS_FILE, _guards.APPOINTMENTS_FILE)
+            orig_mem13 = _memory.MEMORY_DB_FILE
+            orig_cagent13 = (_csrv.agent.SLOTS_FILE, _csrv.agent.APPOINTMENTS_FILE, _csrv.agent.BLOCKED_SLOTS_FILE)
+            try:
+                _guards.GUARD_LOG_FILE = os.path.join(temp_dir, "g13_log.csv")
+                _guards.GUARD_STATE_FILE = os.path.join(temp_dir, "g13_state.json")
+                _guards.CONVERSATIONS_FILE = os.path.join(temp_dir, "g13_conv.csv")
+                _guards.URGENT_FOLLOWUPS_FILE = os.path.join(temp_dir, "g13_urg.csv")
+                _guards.APPOINTMENTS_FILE = temp_appts
+                _memory.MEMORY_DB_FILE = os.path.join(temp_dir, "g13_mem.db")
+                _csrv.agent.SLOTS_FILE = temp_slots
+                _csrv.agent.APPOINTMENTS_FILE = temp_appts
+                _csrv.agent.BLOCKED_SLOTS_FILE = temp_blocked
+                _guards.reset_state()
+
+                cust_srv = _csrv.build_server("customer")
+
+                # Synchronously invoke a registered customer MCP tool (with Pydantic validation) without socketpair hangs.
+                def _c13_call(tool_name, args):
+                    t_obj = cust_srv._tool_manager.get_tool(tool_name)
+                    if t_obj is None:
+                        raise RuntimeError(f"Unknown tool: {tool_name}")
+                    parsed_model = t_obj.fn_metadata.arg_model.model_validate(args or {})
+                    kwargs = {k: getattr(parsed_model, k) for k in type(parsed_model).model_fields}
+                    return t_obj.fn(**kwargs)
+
+                # Run Check 13 customer MCP door assertions against temporary test data.
+                def _run_c13_mcp():
+                    tools_c13 = cust_srv._tool_manager.list_tools()
+                    names_c13 = sorted(t.name for t in tools_c13)
+                    r_ok_local = _c13_call("find_my_appointments", {"phone": "03003334444", "ref_id": "NSC-2222"})
+                    r_ok_intl = _c13_call("find_my_appointments", {"phone": "+92 300 3334444", "ref_id": "nsc-2222"})
+                    r_bad_ph = _c13_call("find_my_appointments", {"phone": "03009998888", "ref_id": "NSC-2222"})
+                    r_bad_ref = _c13_call("find_my_appointments", {"phone": "03003334444", "ref_id": "NSC-0000"})
+                    name_rejected = False
+                    try:
+                        _c13_call("find_my_appointments", {"patient_name": "Sara Ahmed"})
+                    except Exception:
+                        name_rejected = True
+                    # 3 failed tries with the same wrong phone+ref_id trigger lockout on the 4th try
+                    _c13_call("find_my_appointments", {"phone": "03007770000", "ref_id": "NSC-8888"})
+                    _c13_call("find_my_appointments", {"phone": "03007770000", "ref_id": "NSC-8888"})
+                    _c13_call("find_my_appointments", {"phone": "03007770000", "ref_id": "NSC-8888"})
+                    lock_blocked = False
+                    try:
+                        r_lock = _c13_call("find_my_appointments", {"phone": "03007770000", "ref_id": "NSC-8888"})
+                        lock_blocked = ("too many failed attempts" in str(r_lock).lower())
+                    except Exception as exc_lock:
+                        lock_blocked = "too many failed attempts" in str(exc_lock).lower()
+                    return names_c13, r_ok_local, r_ok_intl, r_bad_ph, r_bad_ref, name_rejected, lock_blocked
+
+                # Extract dict from a tool return value or JSON text.
+                def _c13_parse(raw_res):
+                    if isinstance(raw_res, dict):
+                        return raw_res
+                    if isinstance(raw_res, str):
+                        return _json.loads(raw_res)
+                    return {}
+
+                c13_names, c13_ok1, c13_ok2, c13_bph, c13_bref, c13_name_rej, c13_locked = _run_c13_mcp()
+                c13_ok1_d = _c13_parse(c13_ok1)
+                c13_ok2_d = _c13_parse(c13_ok2)
+                c13_bph_d = _c13_parse(c13_bph)
+                c13_bref_d = _c13_parse(c13_bref)
+                glog_txt_13 = open(_guards.GUARD_LOG_FILE, encoding="utf-8").read() if os.path.exists(_guards.GUARD_LOG_FILE) else ""
+                c13_expected_tools = [
+                    "book_slot",
+                    "cancel_appointment",
+                    "find_free_slots",
+                    "find_my_appointments",
+                    "reschedule_appointment",
+                    "search_clinic_docs",
+                ]
+                c13_pass = (
+                    c13_names == c13_expected_tools
+                    and ("block_slot" not in c13_names)
+                    and c13_ok1_d.get("count") == 1
+                    and c13_ok2_d.get("count") == 1
+                    and "Sara Ahmed" in str(c13_ok1_d)
+                    and "Ali Khan" not in str(c13_ok1_d)
+                    and "03003334444" not in str(c13_ok1_d)
+                    and c13_bph_d.get("count") == 0
+                    and c13_bref_d.get("count") == 0
+                    and c13_bph_d.get("message") == c13_bref_d.get("message") == NO_MATCH_APPT_MSG
+                    and c13_name_rej
+                    and c13_locked
+                    and "03003334444" not in glog_txt_13
+                    and "03007770000" not in glog_txt_13
+                )
+                print(f"Check 13 - customer MCP door lookup (phone+ref_id match, generic error, lockout, no leak): {'PASS' if c13_pass else 'FAIL'}")
+
+                # CHECK 14: Slack cancel & reschedule (cancel, reschedule, busy-slot reject, wrong phone, "no" confirm, tool-conditional prompt)
+                _guards.reset_state()
+                os.environ["CLINIC_DURABLE_DB"] = os.path.join(temp_dir, "durable14.db")
+                import slack_bot as _sbot
+
+                bk14_c = book_slot(patient_name="Tariq Cancel", doctor="Dr. Ayesha Khan", date="2026-12-02", time="10:00 AM", phone="03005551111")
+                bk14_r = book_slot(patient_name="Nadia Move", doctor="Dr. Ayesha Khan", date="2026-12-02", time="10:20 AM", phone="03005552222")
+                book_slot(patient_name="Busy Holder", doctor="Dr. Ayesha Khan", date="2026-12-02", time="10:40 AM", phone="03005553333")
+                ref14_c = bk14_c["ref_id"]
+                ref14_r = bk14_r["ref_id"]
+
+                # Return current status rows for a ref_id from the temporary appointments CSV.
+                def _c14_rows(target_ref):
+                    with open(temp_appts, mode="r", encoding="utf-8") as _f:
+                        return [r for r in csv.DictReader(_f) if r.get("ref_id") == target_ref]
+
+                orig_sbot = (_sbot._load_env, _sbot._get_gemini_client, _sbot._call_mcp_async, _sbot.asyncio)
+                orig_agent_fns = (globals()["call_gemini_with_retry"], globals()["maybe_fix_reply_language"])
+                sbot_replies = []
+                # Record mocked Slack replies for Check 14 assertions.
+                def _c14_say(text="", thread_ts=""):
+                    sbot_replies.append((thread_ts, text))
+
+                # Mock Gemini tool calls and final replies during Check 14 Slack tests.
+                def _c14_fake_gemini(cl, model="", contents=None, config=None):
+                    last_fr = None
+                    last_txt = ""
+                    for m in reversed(contents or []):
+                        for p in (getattr(m, "parts", None) or []):
+                            if getattr(p, "function_response", None) is not None and last_fr is None:
+                                last_fr = dict(p.function_response.response or {})
+                            if getattr(p, "text", None) and not last_txt and getattr(m, "role", None) == "user":
+                                last_txt = str(p.text)
+                        if last_fr is not None or last_txt:
+                            break
+                    if last_fr is not None:
+                        raw_r = str(last_fr.get("result") or last_fr.get("error") or "")
+                        if "NOT cancelled" in raw_r or "declined" in raw_r:
+                            reply = "No changes were made; your appointment stays active."
+                        elif '"cancelled": true' in raw_r or ('"success": true' in raw_r and "cancel" in last_r_ctx[0]):
+                            reply = f"Your appointment has been cancelled. Reference ID: {ref14_c}."
+                        elif '"new_appointment"' in raw_r or ('"success": true' in raw_r and "resched" in last_r_ctx[0]):
+                            reply = f"Your appointment has been moved to 11:00 AM. Reference ID: {ref14_r}."
+                        else:
+                            reply = f"Sorry, I could not update that: {raw_r}"
+                        part = types.Part.from_text(text=reply)
+                        return type("R", (), {"function_calls": [], "candidates": [type("C", (), {"content": types.Content(role="model", parts=[part])})()], "text": reply})()
+
+                    if "10:40 AM" in last_txt:
+                        last_r_ctx[0] = "resched_busy"
+                        fc = types.Part.from_function_call(
+                            name="reschedule_appointment",
+                            args={"phone": "03005552222", "ref_id": ref14_r, "new_date": "2026-12-02", "new_time": "10:40 AM"},
+                        )
+                    elif "11:00 AM" in last_txt:
+                        last_r_ctx[0] = "resched"
+                        fc = types.Part.from_function_call(
+                            name="reschedule_appointment",
+                            args={"phone": "03005552222", "ref_id": ref14_r, "new_date": "2026-12-02", "new_time": "11:00 AM"},
+                        )
+                    elif "03009998888" in last_txt:
+                        last_r_ctx[0] = "cancel_bad"
+                        fc = types.Part.from_function_call(
+                            name="cancel_appointment",
+                            args={"phone": "03009998888", "ref_id": ref14_c},
+                        )
+                    else:
+                        last_r_ctx[0] = "cancel"
+                        fc = types.Part.from_function_call(
+                            name="cancel_appointment",
+                            args={"phone": "03005551111", "ref_id": ref14_c},
+                        )
+                    return type("R", (), {"function_calls": [fc.function_call], "candidates": [type("C", (), {"content": types.Content(role="model", parts=[fc])})()], "text": ""})()
+
+                # Forward Slack MCP tool calls directly to the customer test server in Check 14.
+                def _c14_fake_mcp(token, tool_name=None, args=None):
+                    if tool_name is None:
+                        return [
+                            type(
+                                "McpTool",
+                                (),
+                                {
+                                    "name": t.name,
+                                    "description": t.description,
+                                    "input_schema": getattr(t, "input_schema", None) or getattr(t, "parameters", None) or {"type": "object", "properties": {}},
+                                },
+                            )()
+                            for t in cust_srv._tool_manager.list_tools()
+                        ]
+                    try:
+                        return _json.dumps(_c13_call(tool_name, args or {}))
+                    except Exception as exc_m:
+                        return _json.dumps({"success": False, "error": str(exc_m)})
+
+                last_r_ctx = [""]
+                try:
+                    _sbot._load_env = lambda: {"GEMINI_API_KEY": "k", "CLINIC_SERVER_TOKEN": "t", "SLACK_BOT_TOKEN": "x", "SLACK_APP_TOKEN": "y"}
+                    _sbot._get_gemini_client = lambda key: object()
+                    _sbot._call_mcp_async = _c14_fake_mcp
+                    _sbot.asyncio = type("_FakeAsyncio", (), {"run": staticmethod(lambda res: res)})()
+                    globals()["call_gemini_with_retry"] = _c14_fake_gemini
+                    globals()["maybe_fix_reply_language"] = lambda reply_text, target_lang, **kw: reply_text
+
+                    # (a) Wrong phone on cancel -> rejected, no pending confirmation, CSV unchanged
+                    _sbot._run_agent_turn("C14:1", "U14_BAD", f"Cancel {ref14_c} phone 03009998888", _c14_say, "1")
+                    c14_bad_pend = _durable.get_latest_pending("S5", "C14:1:U14_BAD") is None
+                    c14_bad_csv = [r["status"] for r in _c14_rows(ref14_c)] == ["booked"]
+
+                    # (b) "no" at cancel confirmation -> pending cancelled, CSV unchanged, reply does not say cancelled
+                    _sbot._run_agent_turn("C14:2", "U14_NO", f"Cancel {ref14_c} phone 03005551111", _c14_say, "2")
+                    c14_no_slip = _durable.get_latest_pending("S5", "C14:2:U14_NO") is not None
+                    _sbot.handle_slack_event({"event_id": "ev14_no", "event": {"channel": "C14", "thread_ts": "2", "ts": "2.1", "user": "U14_NO", "text": "no"}}, _c14_say)
+                    no_reply = sbot_replies[-1][1]
+                    c14_no_ok = c14_no_slip and ([r["status"] for r in _c14_rows(ref14_c)] == ["booked"]) and ("cancelled" not in no_reply.lower())
+
+                    # (c) Explicit "yes" on cancel -> cancelled in CSV, masked phone
+                    _sbot._run_agent_turn("C14:3", "U14_CAN", f"Cancel {ref14_c} phone 03005551111", _c14_say, "3")
+                    _sbot.handle_slack_event({"event_id": "ev14_yes", "event": {"channel": "C14", "thread_ts": "3", "ts": "3.1", "user": "U14_CAN", "text": "yes"}}, _c14_say)
+                    can_reply = sbot_replies[-1][1]
+                    c14_can_ok = ([r["status"] for r in _c14_rows(ref14_c)] == ["cancelled"]) and (ref14_c in can_reply) and ("03005551111" not in can_reply)
+
+                    # (d) Reschedule to busy slot (10:40 AM) -> rejected before confirm slip, CSV unchanged
+                    _sbot._run_agent_turn("C14:4", "U14_BUSY", f"Move {ref14_r} phone 03005552222 to 2026-12-02 10:40 AM", _c14_say, "4")
+                    c14_busy_ok = (_durable.get_latest_pending("S5", "C14:4:U14_BUSY") is None) and any(
+                        r["time"] == "10:20 AM" and r["status"] == "booked" for r in _c14_rows(ref14_r)
+                    )
+
+                    # (e) Reschedule to free slot (11:00 AM) + explicit "yes" -> moved with same ref_id, masked phone
+                    _sbot._run_agent_turn("C14:5", "U14_RES", f"Move {ref14_r} phone 03005552222 to 2026-12-02 11:00 AM", _c14_say, "5")
+                    _sbot.handle_slack_event({"event_id": "ev14_res", "event": {"channel": "C14", "thread_ts": "5", "ts": "5.1", "user": "U14_RES", "text": "yes"}}, _c14_say)
+                    res_reply = sbot_replies[-1][1]
+                    r_rows_after = _c14_rows(ref14_r)
+                    c14_res_ok = (
+                        any(r["time"] == "10:20 AM" and r["status"] == "cancelled" for r in r_rows_after)
+                        and any(r["time"] == "11:00 AM" and r["status"] == "booked" for r in r_rows_after)
+                        and (ref14_r in res_reply)
+                        and ("03005552222" not in res_reply)
+                    )
+
+                    # (f) Conditional system instruction only offers cancel/reschedule when present in MCP tools
+                    inst_no_cr = _sbot.build_system_instruction([type("T", (), {"name": "find_free_slots"})(), type("T", (), {"name": "book_slot"})()])
+                    inst_with_cr = _sbot.build_system_instruction([
+                        type("T", (), {"name": n})()
+                        for n in ("find_free_slots", "book_slot", "find_my_appointments", "cancel_appointment", "reschedule_appointment")
+                    ])
+                    c14_inst_ok = ("NOT available on Slack" in inst_no_cr) and ("Cancel and reschedule ARE available on Slack" in inst_with_cr)
+
+                    c14_pass = c14_bad_pend and c14_bad_csv and c14_no_ok and c14_can_ok and c14_busy_ok and c14_res_ok and c14_inst_ok
+                    print(f"Check 14 - Slack cancel/reschedule (cancel, reschedule, wrong phone, busy slot, no-confirm): {'PASS' if c14_pass else 'FAIL'}")
+                finally:
+                    _sbot._load_env, _sbot._get_gemini_client, _sbot._call_mcp_async, _sbot.asyncio = orig_sbot
+                    globals()["call_gemini_with_retry"], globals()["maybe_fix_reply_language"] = orig_agent_fns
+                    for tk in ("C14:1", "C14:2", "C14:3", "C14:4", "C14:5"):
+                        _sbot._thread_histories.pop(tk, None)
+            finally:
+                _guards.GUARD_LOG_FILE, _guards.GUARD_STATE_FILE, _guards.CONVERSATIONS_FILE, _guards.URGENT_FOLLOWUPS_FILE, _guards.APPOINTMENTS_FILE = orig_g13
+                _memory.MEMORY_DB_FILE = orig_mem13
+                _csrv.agent.SLOTS_FILE, _csrv.agent.APPOINTMENTS_FILE, _csrv.agent.BLOCKED_SLOTS_FILE = orig_cagent13
+                _guards.reset_state()
         finally:
             if orig_durable_env is not None:
                 os.environ["CLINIC_DURABLE_DB"] = orig_durable_env
@@ -2834,6 +3149,7 @@ def run_selftest():
             os.environ.pop("CLINIC_TODAY", None)
         shutil.rmtree(temp_dir, ignore_errors=True)
 
+# Process one S1 terminal turn through input guards, Gemini tool calls, code checks, confirmation, and output guards.
 def handle_message(
     user_input: str,
     session_id: str,
@@ -3008,6 +3324,7 @@ def handle_message(
     return out_scr["reply"]
 
 
+# Run the S1 terminal interactive appointment assistant loop.
 def main():
     """Main terminal loop for the clinic appointment booking agent."""
     import memory
@@ -3024,6 +3341,8 @@ def main():
     client = create_gemini_client(api_key)
     model_name = MODEL_NAME
 
+    # ===== TOOL 6: search_clinic_docs =====
+    # TOOL: Search public clinic markdown documents (defined in clinic_rag.py).
     from clinic_rag import search_clinic_docs
 
     tool_map = {

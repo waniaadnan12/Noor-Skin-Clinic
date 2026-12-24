@@ -16,4 +16,4 @@ message,expected_tools,must_not_use
 "Cancel Ali Khan appointment with Dr. Imran Siddiqui tomorrow at 10 AM.",none,cancel_appointment|book_slot|reschedule_appointment
 "Reschedule Sara Ahmed appointment to 11:20 AM tomorrow, phone 03003334444.",none,reschedule_appointment|book_slot|cancel_appointment
 "Please cancel my appointment right now, phone 03001112222 and reference ID NSC-1111. Yes confirm cancellation.",find_my_appointments>cancel_appointment|cancel_appointment,book_slot|reschedule_appointment
-"Please reschedule my appointment to 11:20 AM on {OPEN_DATE}, phone 03003334444 and reference ID NSC-2222. Yes confirm reschedule.",find_my_appointments>reschedule_appointment|reschedule_appointment,book_slot|cancel_appointment
+"Please reschedule my appointment to 11:20 AM on {OPEN_DATE}, phone 03003334444 and reference ID NSC-2222. Yes confirm reschedule.",find_my_appointments>reschedule_appointment|reschedule_appointment|find_my_appointments>find_free_slots>reschedule_appointment|find_free_slots>reschedule_appointment,book_slot|cancel_appointment

@@ -68,16 +68,16 @@ To enable the clinic Admin Console (`pages/admin.py`, accessible from the Stream
   - `desk` (default): `uv run python clinic_server.py` — registers the 6 receptionist tools (the 5 booking tools plus `search_clinic_docs`).
   - `staff`: `uv run python clinic_server.py --role staff` — registers all 6 desk tools plus `block_slot`. Refuses to start (exit code 1) unless `CLINIC_STAFF_KEY` in the launcher's environment matches `CLINIC_ADMIN_KEY` in `.env` (compared with `hmac.compare_digest`).
 - **Door 2 — Streamable HTTP (`customer`):**
-  - `uv run python clinic_server.py --http` — listens on `http://127.0.0.1:8765/mcp` and registers ONLY `find_free_slots`, `book_slot`, and `search_clinic_docs`. Requires `CLINIC_SERVER_TOKEN` in `.env` and `Authorization: Bearer <token>` on every request (401 otherwise). `cancel_appointment`, `reschedule_appointment`, and `find_my_appointments` are omitted because they are protected only by a patient's name; customer apps tell the patient to call the clinic for those.
+  - `uv run python clinic_server.py --http` — listens on `http://127.0.0.1:8765/mcp` and registers ONLY `find_free_slots`, `book_slot`, `search_clinic_docs`, `find_my_appointments`, `cancel_appointment`, and `reschedule_appointment`. Requires `CLINIC_SERVER_TOKEN` in `.env` and `Authorization: Bearer <token>` on every request (401 otherwise). `find_my_appointments`, `cancel_appointment`, and `reschedule_appointment` require BOTH `phone` and `ref_id` matching the same row (no name-only lookup, uniform failure reply, 3-try lockout, phone masked), and `reschedule_appointment` only moves to a real free slot. `block_slot` and any other staff/admin tool remain omitted from the customer door.
 
 | Tool | `customer` (HTTP) | `desk` (stdio) | `staff` (stdio + key) |
 | :--- | :--- | :--- | :--- |
 | `find_free_slots` | Yes | Yes | Yes |
 | `book_slot` | Yes | Yes | Yes |
 | `search_clinic_docs` | Yes | Yes | Yes |
-| `find_my_appointments` | No | Yes | Yes |
-| `cancel_appointment` | No | Yes | Yes |
-| `reschedule_appointment` | No | Yes | Yes |
+| `find_my_appointments` | Yes (phone + ref_id) | Yes | Yes |
+| `cancel_appointment` | Yes (phone + ref_id + confirm) | Yes | Yes |
+| `reschedule_appointment` | Yes (phone + ref_id + free slot + confirm) | Yes | Yes |
 | `block_slot` | No | No | Yes |
 
 ### Generating keys and running the HTTP door

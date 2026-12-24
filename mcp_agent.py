@@ -55,7 +55,9 @@ def build_system_instruction(mcp_tools, now=None, patient_lang: Optional[str] = 
             include_docs_tool=has_docs_tool(mcp_tools),
             patient_lang=patient_lang,
         )
-        + "\n\nIMPORTANT: The app asks the patient for confirmation itself, "
+        + "\n\nIMPORTANT: Before calling book_slot, ALWAYS call find_free_slots(doctor=..., date=..., time=...) "
+        "for that doctor, date, and time first, even when the patient gave all details, in English or Roman Urdu. "
+        "The app asks the patient for confirmation itself, "
         "so do not ask again in the chat. "
         "If the patient declined, reply that nothing was done, and ask whether they want a different doctor or time. "
         "Never say the appointment is \"ready to be booked\" after a decline."

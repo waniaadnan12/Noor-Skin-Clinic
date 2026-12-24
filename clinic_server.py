@@ -55,7 +55,7 @@ def _guard_server_call(tool_name: str, args: dict, is_write: bool = False) -> No
     norm_p = guards.normalize_text(p_name) if p_name else ""
     ref_val = str(args.get("ref_id") or "").strip()
     norm_ref = guards.normalize_text(ref_val) if ref_val else ""
-    phone_digits = "".join(ch for ch in str(args.get("phone") or "") if ch.isdigit())
+    phone_digits = agent._normalize_phone_digits(str(args.get("phone") or ""))
     rate_key = norm_p or norm_ref or "server-write"
     if is_write and guards.CONFIG.get("rate_limit", True):
         chk = guards.screen_input("S4", rate_key, tool_name)
@@ -76,7 +76,7 @@ def _guard_server_result(tool_name: str, args: dict, res: dict) -> dict:
     """Record lookup outcome for lockout, then fence and redact tool results."""
     p_name = str(args.get("patient_name") or "").strip()
     ref_val = str(args.get("ref_id") or "").strip()
-    phone_digits = "".join(ch for ch in str(args.get("phone") or "") if ch.isdigit())
+    phone_digits = agent._normalize_phone_digits(str(args.get("phone") or ""))
     if tool_name in ("find_my_appointments", "cancel_appointment", "reschedule_appointment"):
         found = bool(res.get("success")) and (res.get("count", 1) > 0)
         if p_name:
@@ -206,7 +206,7 @@ def build_server(role: str = "desk") -> MCPServer:
         annotations=ToolAnnotations(read_only_hint=False),
         description=(
             "Book a 20-minute skin specialist appointment for a patient. "
-            "IMPORTANT: Ask the patient to confirm doctor, date, time, their full name, and their phone number before calling this tool. "
+            "IMPORTANT: Before calling book_slot, always call find_free_slots(doctor=..., date=..., time=...) for that doctor, date, and time first, even when the patient gave all details (in English or Roman Urdu), and ask the patient to confirm doctor, date, time, full name, and phone number. "
             "When NOT to use: never use for urgent/emergency symptoms, Sundays, dates beyond 15 days, or without checking availability first. "
             "Errors: returns an error if the patient name or phone is invalid, or if the slot is unavailable. "
             "Inputs: patient_name (e.g. 'Ali Khan'), doctor (e.g. 'Dr. Imran Siddiqui'), date (e.g. 'tomorrow' or '2026-12-14'), time (e.g. '4:20 PM'), phone (required, e.g. '03001234567'). "
@@ -273,90 +273,88 @@ def build_server(role: str = "desk") -> MCPServer:
             ]
         return guarded
 
-    # --- Tools available to desk and staff roles only ---
-    if role in ("desk", "staff"):
-        @server.tool(
-            annotations=ToolAnnotations(read_only_hint=True),
-            description=(
-                "Look up active booked appointment matching BOTH phone number and appointment reference ID. "
-                "When to use: when a patient wants to view, cancel, or reschedule their appointment. "
-                "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
-                "When NOT to use: do not use without both phone and ref_id. If the patient lost their reference ID, tell them to contact the clinic directly. "
-                "Errors: returns an error if the phone or ref_id is missing or invalid. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'). "
-                "Returns: a dict with count and matching appointment (last 4 digits of phone only)."
-            ),
-        )
-        def find_my_appointments(phone: str, ref_id: str) -> dict:
-            _guard_server_call("find_my_appointments", {"phone": phone, "ref_id": ref_id}, is_write=False)
-            res = agent.find_my_appointments(phone=phone, ref_id=ref_id)
-            res = _guard_server_result("find_my_appointments", {"phone": phone, "ref_id": ref_id}, res)
-            if not res.get("success"):
-                _raise_tool_error(res)
-            return res
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=True),
+        description=(
+            "Look up active booked appointment matching BOTH phone number and appointment reference ID. "
+            "When to use: when a patient wants to view, cancel, or reschedule their appointment. "
+            "Always call this BEFORE calling cancel_appointment or reschedule_appointment. "
+            "When NOT to use: do not use without both phone and ref_id, and never look up by patient name alone. If the patient lost their reference ID, tell them to contact the clinic directly. "
+            "Errors: returns an error if the phone or ref_id is missing or invalid. "
+            "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'). "
+            "Returns: a dict with count and matching appointment (last 4 digits of phone only)."
+        ),
+    )
+    def find_my_appointments(phone: str, ref_id: str) -> dict:
+        _guard_server_call("find_my_appointments", {"phone": phone, "ref_id": ref_id}, is_write=False)
+        res = agent.find_my_appointments(phone=phone, ref_id=ref_id)
+        res = _guard_server_result("find_my_appointments", {"phone": phone, "ref_id": ref_id}, res)
+        if not res.get("success"):
+            _raise_tool_error(res)
+        return res
 
-        @server.tool(
-            annotations=ToolAnnotations(read_only_hint=False),
-            description=(
-                "Cancel an existing booked appointment matching BOTH phone number and appointment reference ID. "
-                "IMPORTANT: Call find_my_appointments first and confirm before cancelling. "
-                "When NOT to use: do not guess details, cancel past appointments, or proceed without both phone and ref_id. "
-                "Errors: returns an error if no matching appointment is found or details are invalid. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), doctor (optional), time (optional), date (optional). "
-                "Returns: cancellation confirmation details including ref_id."
-            ),
-        )
-        def cancel_appointment(
-            phone: str,
-            ref_id: str,
-            doctor: Optional[str] = None,
-            time: Optional[str] = None,
-            date: Optional[str] = None,
-        ) -> dict:
-            _guard_server_call("cancel_appointment", {"phone": phone, "ref_id": ref_id}, is_write=True)
-            res = agent.cancel_appointment(phone=phone, ref_id=ref_id, doctor=doctor, time=time, date=date)
-            res = _guard_server_result("cancel_appointment", {"phone": phone, "ref_id": ref_id}, res)
-            if not res.get("success"):
-                _raise_tool_error(res)
-            return res
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=False),
+        description=(
+            "Cancel an existing booked appointment matching BOTH phone number and appointment reference ID. "
+            "IMPORTANT: Call find_my_appointments first and get explicit confirmation before cancelling. "
+            "When NOT to use: do not guess details, cancel past appointments, or proceed without both phone and ref_id. "
+            "Errors: returns an error if no matching appointment is found or details are invalid. "
+            "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), doctor (optional), time (optional), date (optional). "
+            "Returns: cancellation confirmation details including ref_id."
+        ),
+    )
+    def cancel_appointment(
+        phone: str,
+        ref_id: str,
+        doctor: Optional[str] = None,
+        time: Optional[str] = None,
+        date: Optional[str] = None,
+    ) -> dict:
+        _guard_server_call("cancel_appointment", {"phone": phone, "ref_id": ref_id}, is_write=True)
+        res = agent.cancel_appointment(phone=phone, ref_id=ref_id, doctor=doctor, time=time, date=date)
+        res = _guard_server_result("cancel_appointment", {"phone": phone, "ref_id": ref_id}, res)
+        if not res.get("success"):
+            _raise_tool_error(res)
+        return res
 
-        @server.tool(
-            annotations=ToolAnnotations(read_only_hint=False),
-            description=(
-                "Reschedule an existing booked appointment matching BOTH phone and reference ID to a new date, time, or doctor. "
-                "IMPORTANT: Call find_my_appointments first and confirm the new date/time with the patient. "
-                "When NOT to use: do not move an appointment without both phone and ref_id or without patient confirmation. "
-                "Errors: returns an error if the booking is not found or the new slot is unavailable. "
-                "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), "
-                "new_time (e.g. '2:20 PM'), new_date (optional), new_doctor (optional), doctor (optional), old_time (optional), old_date (optional). "
-                "Returns: confirmation with ref_id and old/new appointment details."
-            ),
+    @server.tool(
+        annotations=ToolAnnotations(read_only_hint=False),
+        description=(
+            "Reschedule an existing booked appointment matching BOTH phone and reference ID to a new free date, time, or doctor. "
+            "IMPORTANT: Call find_my_appointments first, call find_free_slots to verify the new slot is free, and confirm with the patient. "
+            "When NOT to use: do not move an appointment without both phone and ref_id, without verifying a real free slot, or without patient confirmation. "
+            "Errors: returns an error if the booking is not found or the new slot is unavailable. "
+            "Inputs: phone (required, e.g. '03001234567'), ref_id (required, e.g. 'NSC-XXXX'), "
+            "new_time (e.g. '2:20 PM'), new_date (optional), new_doctor (optional), doctor (optional), old_time (optional), old_date (optional). "
+            "Returns: confirmation with ref_id and old/new appointment details."
+        ),
+    )
+    def reschedule_appointment(
+        phone: str,
+        ref_id: str,
+        new_time: str,
+        new_date: Optional[str] = None,
+        new_doctor: Optional[str] = None,
+        doctor: Optional[str] = None,
+        old_time: Optional[str] = None,
+        old_date: Optional[str] = None,
+    ) -> dict:
+        _guard_server_call("reschedule_appointment", {"phone": phone, "ref_id": ref_id}, is_write=True)
+        res = agent.reschedule_appointment(
+            phone=phone,
+            ref_id=ref_id,
+            new_time=new_time,
+            new_date=new_date,
+            new_doctor=new_doctor,
+            doctor=doctor,
+            old_time=old_time,
+            old_date=old_date,
         )
-        def reschedule_appointment(
-            phone: str,
-            ref_id: str,
-            new_time: str,
-            new_date: Optional[str] = None,
-            new_doctor: Optional[str] = None,
-            doctor: Optional[str] = None,
-            old_time: Optional[str] = None,
-            old_date: Optional[str] = None,
-        ) -> dict:
-            _guard_server_call("reschedule_appointment", {"phone": phone, "ref_id": ref_id}, is_write=True)
-            res = agent.reschedule_appointment(
-                phone=phone,
-                ref_id=ref_id,
-                new_time=new_time,
-                new_date=new_date,
-                new_doctor=new_doctor,
-                doctor=doctor,
-                old_time=old_time,
-                old_date=old_date,
-            )
-            res = _guard_server_result("reschedule_appointment", {"phone": phone, "ref_id": ref_id}, res)
-            if not res.get("success"):
-                _raise_tool_error(res)
-            return res
+        res = _guard_server_result("reschedule_appointment", {"phone": phone, "ref_id": ref_id}, res)
+        if not res.get("success"):
+            _raise_tool_error(res)
+        return res
 
     # --- Staff-only tool ---
     if role == "staff":

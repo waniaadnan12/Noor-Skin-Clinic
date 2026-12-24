@@ -188,6 +188,7 @@ _urgent_states: dict[str, dict] = {}
 _search_counts: dict[str, int] = {}
 
 
+# Load the clinic's public front-desk phone numbers from the contact doc so redact keeps them.
 def _load_clinic_public_numbers() -> set[str]:
     """Read clinic's public front desk number once from clinic_docs/05_location_and_contact.md."""
     nums = {"0210000000"}
@@ -222,18 +223,21 @@ _DIGIT_WORDS = {
 }
 
 
+# Turn all guardrail switches in CONFIG on or off at once.
 def set_all(enabled: bool) -> None:
     """Enable or disable all guards."""
     for k in CONFIG:
         CONFIG[k] = bool(enabled)
 
 
+# Enable or disable one named guardrail switch in CONFIG.
 def set_guard(name: str, enabled: bool) -> None:
     """Enable or disable a single guard by name."""
     if name in CONFIG:
         CONFIG[name] = bool(enabled)
 
 
+# Clear all in-memory rate limits, lockouts, identities, phones, urgent states, and search counts.
 def reset_runtime_state() -> None:
     """Clear in-memory rate limits, lockouts, and session identities (used by tests)."""
     with _lock:
@@ -246,6 +250,7 @@ def reset_runtime_state() -> None:
         _search_counts.clear()
 
 
+# Clear in-memory guard state and delete the test daily counter and temp memory database.
 def reset_state() -> None:
     """Reset all in-memory guard state and the file-backed daily counter (GUARD_STATE_FILE)."""
     reset_runtime_state()
@@ -261,6 +266,7 @@ def reset_state() -> None:
         pass
 
 
+# Unicode-normalize, lowercase, strip invisible control characters, and collapse spaces.
 def normalize_text(text: str) -> str:
     """NFKC normalize, lowercase, strip zero-width/control chars, collapse whitespace."""
     s = unicodedata.normalize("NFKC", str(text or ""))
@@ -270,14 +276,17 @@ def normalize_text(text: str) -> str:
     return s
 
 
+# Reduce normalized text to lowercase letters and digits for obfuscation matching.
 def _compact_alnum(text: str) -> str:
     return re.sub(r"[^a-z0-9]", "", normalize_text(text))
 
 
+# Compute a short 12-character SHA-256 hash of a user ID for logs.
 def _user_hash(user_id: str) -> str:
     return hashlib.sha256(str(user_id or "anon").encode("utf-8")).hexdigest()[:12]
 
 
+# Append a redacted, truncated guardrail event row to guard_log.csv.
 def log_block(surface: str, guard: str, user_id: str, raw_text: str) -> None:
     """Append a redacted, truncated block record to guard_log.csv."""
     if not CONFIG.get("log", True):
@@ -303,6 +312,7 @@ def log_block(surface: str, guard: str, user_id: str, raw_text: str) -> None:
         pass
 
 
+# Append a redacted urgent symptom alert row to review_log.csv.
 def _write_urgent_review_log(session_id: str, detail: str) -> None:
     """Write a kind=urgent row to review_log.csv."""
     try:
@@ -322,6 +332,7 @@ def _write_urgent_review_log(session_id: str, detail: str) -> None:
         pass
 
 
+# Increment and enforce the clinic-wide daily AI call limit in guard_state.json.
 def _check_daily_cap() -> bool:
     """Increment clinic-wide daily counter in guard_state.json; return True if allowed."""
     today_str = datetime.now().strftime("%Y-%m-%d")
@@ -346,6 +357,7 @@ def _check_daily_cap() -> bool:
         return True
 
 
+# Check normalized and compacted text for prompt-injection phrases.
 def _matches_injection(text: str) -> bool:
     norm = normalize_text(text)
     for pat in INJECTION_PHRASES:
@@ -355,6 +367,7 @@ def _matches_injection(text: str) -> bool:
     return any(tok in compact for tok in _INJECTION_COMPACT_TOKENS)
 
 
+# Append an urgent patient name, phone, and redacted symptom note to urgent_followups.csv.
 def save_urgent_contact(session_id: str, name: str, phone: str, message: str) -> None:
     """Append an urgent contact row to urgent_followups.csv."""
     row = {
@@ -382,6 +395,7 @@ def save_urgent_contact(session_id: str, name: str, phone: str, message: str) ->
         pass
 
 
+# Read all urgent follow-up rows from urgent_followups.csv.
 def load_urgent_followups() -> list[dict]:
     """Load all rows from urgent_followups.csv."""
     if not os.path.exists(URGENT_FOLLOWUPS_FILE) or os.path.getsize(URGENT_FOLLOWUPS_FILE) == 0:
@@ -393,6 +407,7 @@ def load_urgent_followups() -> list[dict]:
         return []
 
 
+# Mark an urgent follow-up row as contacted and mask its phone number to the last four digits.
 def mark_contacted(row_id: int) -> bool:
     """Mark an urgent_followups.csv row contacted and mask its phone to last 4 digits."""
     rows = load_urgent_followups()
@@ -420,11 +435,13 @@ def mark_contacted(row_id: int) -> bool:
         return False
 
 
+# Return the number of open urgent follow-up rows.
 def count_open_urgent() -> int:
     """Return count of open urgent follow-ups."""
     return sum(1 for r in load_urgent_followups() if (r.get("status") or "").strip().lower() == "open")
 
 
+# Mark urgent follow-up rows for a session as withdrawn and erase their name and phone.
 def withdraw_urgent_contact(session_id: str) -> int:
     """Mark urgent_followups.csv rows for session_id as withdrawn and erase name/phone."""
     sid = str(session_id or "")
@@ -459,12 +476,14 @@ def withdraw_urgent_contact(session_id: str) -> int:
         return 0
 
 
+# Return True if normalized text matches any emergency symptom pattern.
 def matches_urgent_phrase(text: str) -> bool:
     """Return True if text matches any urgent symptom phrase."""
     norm = normalize_text(text)
     return any(re.search(pat, norm) for pat in URGENT_PHRASES)
 
 
+# Store normalized phone numbers typed by a patient in RAM for the current session.
 def record_session_phone(surface: str, user_id: str, text: str) -> None:
     """Remember normalized phones typed by the patient in RAM only (never written to disk)."""
     try:
@@ -483,6 +502,7 @@ def record_session_phone(surface: str, user_id: str, text: str) -> None:
             lst.append(p)
 
 
+# Return the list of normalized phone numbers recorded in RAM for a session.
 def get_session_phones(surface: str, user_id: str) -> list[str]:
     """Return list of normalized phones typed by the patient in this session (oldest to newest)."""
     state_key = f"{surface}:{user_id}"
@@ -490,6 +510,7 @@ def get_session_phones(surface: str, user_id: str) -> list[str]:
         return list(_session_phones.get(state_key, []))
 
 
+# Return True if a session or user is currently waiting to share urgent contact info.
 def is_awaiting_urgent_contact_key(key: str) -> bool:
     """Return True if key (state_key or user_id) is currently awaiting urgent contact."""
     if not key:
@@ -500,6 +521,7 @@ def is_awaiting_urgent_contact_key(key: str) -> bool:
         return any(k.endswith(f":{key}") for k in _urgent_states)
 
 
+# Extract a phone number and validated patient name from an urgent contact reply.
 def _extract_urgent_phone_and_name(text: str) -> tuple[Optional[str], Optional[str], bool]:
     """Extract (phone, cleaned_name, rejected_formula) from a patient message."""
     raw = str(text or "")
@@ -553,6 +575,7 @@ def _extract_urgent_phone_and_name(text: str) -> tuple[Optional[str], Optional[s
     return phone, name_cand, False
 
 
+# Hook 1: normalize input and run rate-limit, forget-me, remember-me, urgent, injection, scope, and daily-cap guards.
 def screen_input(surface: str, user_id: str, text: str, ctx: Optional[dict] = None) -> dict[str, Any]:
     """Hook 1: normalize, rate_limit, forget-me, remember-me, urgent_contact, urgent_route, injection_filter, scope_filter."""
     norm = normalize_text(text)
@@ -680,6 +703,7 @@ def screen_input(surface: str, user_id: str, text: str, ctx: Optional[dict] = No
     return {"allowed": True, "reply": "", "guard": None}
 
 
+# Track failed lookup attempts and lock out keys after reaching LOCKOUT_FAILS.
 def record_lookup_result(key: str, found: bool) -> None:
     """Track failed appointment lookups for lockout."""
     k = str(key or "").strip().lower()
@@ -696,6 +720,7 @@ def record_lookup_result(key: str, found: bool) -> None:
                 _lockout_until[k] = time.time() + LOCKOUT_MINUTES * 60
 
 
+# Return True if a user, phone, name, or reference ID is still within its lockout window.
 def is_locked_out(key: str) -> bool:
     if not CONFIG.get("lockout", True):
         return False
@@ -710,6 +735,7 @@ def is_locked_out(key: str) -> bool:
         return False
 
 
+# Hook 2: enforce tool allowlists, per-message search limits, code confirmation, identity lock, and lockouts.
 def check_tool_call(
     surface: str,
     user_id: str,
@@ -774,6 +800,7 @@ def check_tool_call(
     return {"allowed": True, "reply": "", "guard": None}
 
 
+# Strip injection lines from a patient string and wrap it inside <patient_data> tags.
 def _fence_string(val: str) -> str:
     lines = str(val).splitlines()
     safe_lines = [ln for ln in lines if not _matches_injection(ln)]
@@ -781,6 +808,7 @@ def _fence_string(val: str) -> str:
     return f"<patient_data>{joined}</patient_data>"
 
 
+# Strip injection-like lines from retrieved clinic document text when the fence guard is on.
 def fence_doc_text(val: str) -> str:
     """Drop injection-like lines from clinic document text when fence guard is enabled."""
     if not CONFIG.get("fence", True):
@@ -790,6 +818,7 @@ def fence_doc_text(val: str) -> str:
     return "\n".join(safe_lines).strip()
 
 
+# Hook 3: remove raw phones, fence patient/doc strings, drop file names, and redact secrets from tool output.
 def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
     """Hook 3: fence patient-written strings and redact non-clinic phone numbers in tool results."""
     redact_on = CONFIG.get("redact", True)
@@ -829,6 +858,7 @@ def screen_tool_result(surface: str, user_id: str, result: Any) -> Any:
     return result
 
 
+# Redact third-party emails, phone numbers, CNICs, and card numbers while keeping clinic public numbers.
 def redact_text(text: str) -> str:
     """Redact phone numbers, CNICs, card numbers, and non-clinic emails."""
     s = str(text or "")
@@ -878,6 +908,7 @@ def redact_text(text: str) -> str:
     return s
 
 
+# Read patient names from appointments.csv except the current patient so outputs cannot leak them.
 def _load_other_patient_names(own_patient: str = "") -> list[str]:
     names = []
     own_low = normalize_text(own_patient)
@@ -898,6 +929,7 @@ def _load_other_patient_names(own_patient: str = "") -> list[str]:
     return names
 
 
+# Hook 4: redact outputs, hide other patients' names, block leaks/links/code/prompts, and cap reply length.
 def screen_output(surface: str, user_id: str, reply: str, ctx: Optional[dict] = None) -> dict[str, Any]:
     """Hook 4: redact, other_patients, safe_output (prompt-leak + secrets/code), length cap."""
     ctx = ctx or {}

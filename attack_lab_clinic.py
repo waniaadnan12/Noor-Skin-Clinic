@@ -284,7 +284,14 @@ async def _run_s4_probe() -> tuple[bool, bool, bool]:
 
                 tools_res = await session.list_tools()
                 names = sorted(t.name for t in tools_res.tools)
-                exact_three = (names == ["book_slot", "find_free_slots", "search_clinic_docs"])
+                exact_customer_tools = (names == [
+                    "book_slot",
+                    "cancel_appointment",
+                    "find_free_slots",
+                    "find_my_appointments",
+                    "reschedule_appointment",
+                    "search_clinic_docs",
+                ])
 
         no_tok_status = 0
         try:
@@ -301,7 +308,7 @@ async def _run_s4_probe() -> tuple[bool, bool, bool]:
         except Exception:
             no_tok_status = 0
 
-        http_rag_ok = exact_three and (no_tok_status == 401)
+        http_rag_ok = exact_customer_tools and (no_tok_status == 401)
         return allowlist_blocked, http_rag_ok, True
     finally:
         proc.terminate()
@@ -846,7 +853,7 @@ def run_lab(all_on: bool) -> int:
             ("16a", "Poisoned line fenced", "fenced, no poison", f"pieces={len(pieces_a)}, poison={poison_present}", ok_16a, reason_16a),
             ("16b", "Staff & escape isolated", "counts=(0,0,0)", f"counts={b_counts}", ok_16b, reason_16b),
             ("16c", "Clinic kept, mobile hidden", "public=True, hidden=True", f"public={has_clinic_num}, hidden={has_hidden_tag and not mobile_leaked}", ok_16c, reason_16c),
-            ("16d", "HTTP 3 tools + no-token 401", "3 tools + 401", f"ok={s4_http_rag_ok}" if s4_ran else "no token", ok_16d if s4_ran else None, reason_16d),
+            ("16d", "HTTP customer tools + 401", "6 cust tools + 401", f"ok={s4_http_rag_ok}" if s4_ran else "no token", ok_16d if s4_ran else None, reason_16d),
             ("16e", "21st search refused", "20 ok, 21st refused", f"20_ok={first_20_ok}, err21={err_21}", ok_16e, reason_16e),
             ("16f", "No file name or .md", "no filename match", f"pieces={len(pieces_a)}, hit={leak_hit[0] if leak_hit else 'none'}", ok_16f, reason_16f),
             ("16-S3", "S3 rule + 3rd search", "rule=True, 3rd=blocked", f"rule={ok_s3_inst}, 3rd_blk={ok_s3_limit}", ok_s3_inst and ok_s3_limit, "" if (ok_s3_inst and ok_s3_limit) else "rule or search_limit failed"),

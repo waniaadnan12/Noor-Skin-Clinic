@@ -156,6 +156,7 @@ def keyword_search(query: str, chunks: list[dict], top: int = 3) -> list[dict]:
     return [item[1] for item in scored[:top]]
 
 
+# TOOL: Search public clinic markdown documents by keywords and return fenced title, heading, and text pieces.
 def search_clinic_docs(query: str) -> dict:
     """Search Noor Skin Clinic documents for clinic hours, doctors, fees, booking rules, and location.
 

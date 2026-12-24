@@ -258,15 +258,56 @@ def _sync_session_query_param() -> None:
         st.query_params["sid"] = sid
 
 
+def _clear_pending_ui_lock() -> None:
+    """Clear transient Streamlit UI button-lock flags after a decision completes or aborts."""
+    st.session_state.pop("processing_action_id", None)
+    st.session_state.pop("queued_decision", None)
+
+
+def _queue_pending_decision(action_id: str, choice: str) -> None:
+    """Lock pending UI buttons immediately on click and record one decision per action_id."""
+    aid = str(action_id or "")
+    if not aid or st.session_state.get("processing_action_id") == aid:
+        return
+    st.session_state["processing_action_id"] = aid
+    st.session_state["queued_decision"] = {"action_id": aid, "choice": choice}
+
+
+def _is_pending_ui_locked(action_id: str) -> bool:
+    """Return True while the pending action is locked in UI state or no longer waiting in durable.db."""
+    aid = str(action_id or "")
+    if not aid:
+        return False
+    if st.session_state.get("processing_action_id") == aid:
+        return True
+    qd = st.session_state.get("queued_decision")
+    if isinstance(qd, dict) and qd.get("action_id") == aid:
+        return True
+    row = durable.get_action(aid)
+    return (row is not None) and (row.get("status") != "waiting")
+
+
+def _consume_queued_decision(action_id: str) -> str:
+    """Return queued 'confirm' or 'cancel' choice for action_id, or empty string."""
+    aid = str(action_id or "")
+    qd = st.session_state.get("queued_decision")
+    if isinstance(qd, dict) and qd.get("action_id") == aid:
+        return str(qd.get("choice") or "")
+    return ""
+
+
 def _claim_or_abort_pending(pending: dict) -> bool:
     """Atomically claim a durable pending action; on duplicate/expired/started, notify & abort."""
     action_id = str(pending.get("action_id") or "")
     claimed, prev_row = durable.claim_pending(action_id, owner_key=st.session_state.session_id)
     if claimed:
         return True
+    _clear_pending_ui_lock()
     prev_status = (prev_row or {}).get("status", "")
-    if prev_status == "started":
-        msg = "We could not verify whether your previous request completed. Please contact the clinic directly before trying again."
+    if prev_status in ("started", "uncertain"):
+        msg = "We could not verify whether your previous request completed (status: uncertain). Please check manually with the clinic before trying again."
+    elif prev_status == "failed":
+        msg = "The previous attempt failed without changing anything. Please submit a new request if you would like to try again."
     elif prev_status == "expired":
         msg = "This confirmation expired after 15 minutes. Nothing was changed; please submit your request again."
     else:
@@ -281,24 +322,27 @@ def _cancel_pending_choice(tool_name: str, pending: dict, args: dict, declined_r
     """Atomically cancel/decline a pending slip, log reply, erase args, and rerun."""
     if not _claim_or_abort_pending(pending):
         return
-    durable.finish_pending(str(pending.get("action_id") or ""), "cancelled")
-    patient_msgs = _patient_messages_from_session()
-    tool_plain = format_tool_call_plain(tool_name, args, declined_res)
-    tools_list = list(pending.get("tools_so_far") or [])
-    tools_list.append(tool_plain)
-    mc = pending.get("pending_model_content") or types.Content(
-        role="model",
-        parts=[types.Part.from_function_call(name=tool_name, args=agent.mask_args_for_log(args))],
-    )
-    st.session_state.gemini_history.append(mc)
-    st.session_state.gemini_history.append(types.Content(
-        role="user",
-        parts=[types.Part.from_function_response(name=tool_name, response={"result": declined_res})],
-    ))
-    reply_text = _finalize_confirm_reply(tool_name, declined_res, args, api_key, patient_msgs)
-    st.session_state.messages.append({"role": "Agent", "content": reply_text, "tools": tools_list})
-    append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
-    st.session_state.pending_action = None
+    try:
+        durable.finish_pending(str(pending.get("action_id") or ""), "cancelled")
+        patient_msgs = _patient_messages_from_session()
+        tool_plain = format_tool_call_plain(tool_name, args, declined_res)
+        tools_list = list(pending.get("tools_so_far") or [])
+        tools_list.append(tool_plain)
+        mc = pending.get("pending_model_content") or types.Content(
+            role="model",
+            parts=[types.Part.from_function_call(name=tool_name, args=agent.mask_args_for_log(args))],
+        )
+        st.session_state.gemini_history.append(mc)
+        st.session_state.gemini_history.append(types.Content(
+            role="user",
+            parts=[types.Part.from_function_response(name=tool_name, response={"result": declined_res})],
+        ))
+        reply_text = _finalize_confirm_reply(tool_name, declined_res, args, api_key, patient_msgs)
+        st.session_state.messages.append({"role": "Agent", "content": reply_text, "tools": tools_list})
+        append_conversation_row(st.session_state.session_id, "agent", reply_text, tools_list)
+        st.session_state.pending_action = None
+    finally:
+        _clear_pending_ui_lock()
     st.rerun()
 
 def append_conversation_row(session_id: str, role: str, text: str, tools: list[str] | None = None) -> None:
@@ -645,6 +689,13 @@ if "session_id" not in st.session_state:
         st.session_state.session_id = _qp_sid
     else:
         st.session_state.session_id = generate_session_id()
+if "dismissed_uncertain_ids" not in st.session_state:
+    st.session_state.dismissed_uncertain_ids = set()
+_STARTUP_DONE_KEY = "_noor_durable_recovered"
+if not getattr(durable, _STARTUP_DONE_KEY, False):
+    durable.expire_old()
+    durable.mark_interrupted_as_uncertain("S2")
+    setattr(durable, _STARTUP_DONE_KEY, True)
 if "memory_purged" not in st.session_state:
     memory.purge_expired()
     durable.expire_old()
@@ -669,6 +720,7 @@ def chat_page():
             st.markdown('<div class="top-new-chat-wrapper">', unsafe_allow_html=True)
             if st.button("New chat", key="btn_top_new_chat", use_container_width=True):
                 durable.cancel_owner_waiting("S2", st.session_state.session_id)
+                _clear_pending_ui_lock()
                 st.session_state.messages = []
                 st.session_state.gemini_history = []
                 st.session_state.pending_action = None
@@ -911,17 +963,21 @@ def chat_page():
     # Restore Durable Pending Confirmation or Interrupted 'started' Warning
     # -----------------------------------------------------------------------------
     if st.session_state.pending_action is None:
-        _restored = durable.get_latest_pending("S2", st.session_state.session_id)
+        _restored = durable.get_latest_pending("S2", st.session_state.session_id, include_uncertain=True)
         if _restored:
-            if _restored.get("status") == "started":
+            _rest_id = _restored.get("action_id", "")
+            _rest_status = _restored.get("status")
+            if _rest_status in ("started", "uncertain") and _rest_id not in st.session_state.get("dismissed_uncertain_ids", set()):
                 st.warning(
-                    "We could not verify whether your previous request completed. "
-                    "Please contact the clinic directly before trying again."
+                    "Your previous request was interrupted after starting and its outcome is uncertain. "
+                    "It was not retried automatically—please check manually with the clinic before trying again."
                 )
-                if st.button("Dismiss", key="btn_dismiss_started"):
-                    durable.finish_pending(_restored["action_id"], "failed")
+                if st.button("Dismiss", key=f"btn_dismiss_uncertain_{_rest_id}"):
+                    if _rest_status == "started":
+                        durable.finish_pending(_rest_id, "uncertain")
+                    st.session_state.dismissed_uncertain_ids.add(_rest_id)
                     st.rerun()
-            elif _restored.get("status") == "waiting":
+            elif _rest_status == "waiting":
                 st.session_state.pending_action = {
                     "action_id": _restored["action_id"],
                     "tool_name": _restored["tool_name"],
@@ -938,6 +994,20 @@ def chat_page():
         pending = st.session_state.pending_action
         tool_name = pending.get("tool_name")
         args = pending.get("args", {})
+        action_id = str(pending.get("action_id") or "")
+        if not action_id:
+            action_id = durable.create_pending(
+                "S2",
+                st.session_state.session_id,
+                str(tool_name or ""),
+                args,
+                user_key=st.session_state.session_id,
+                thread_key=st.session_state.session_id,
+                extra={"tools_so_far": list(pending.get("tools_so_far") or [])},
+            )
+            pending["action_id"] = action_id
+        ui_locked = _is_pending_ui_locked(action_id)
+        decision = _consume_queued_decision(action_id)
 
         if tool_name == "book_slot":
             doc = args.get("doctor", "the doctor")
@@ -973,8 +1043,29 @@ def chat_page():
 
             c1, c2 = st.columns([1, 1])
             with c1:
-                if st.button("Confirm booking", type="primary", use_container_width=True):
-                    if _claim_or_abort_pending(pending):
+                st.button(
+                    "Confirm booking",
+                    key=f"btn_confirm_book_slot_{action_id}",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "confirm"),
+                )
+            with c2:
+                st.button(
+                    "Cancel",
+                    key=f"btn_cancel_book_slot_{action_id}",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "cancel"),
+                )
+
+            if decision == "confirm":
+                if _claim_or_abort_pending(pending):
+                    try:
                         with st.spinner("Checking the diary..."):
                             patient_msgs = _patient_messages_from_session()
                             session_phones = guards.get_session_phones("S2", st.session_state.session_id)
@@ -1000,7 +1091,7 @@ def chat_page():
                                 res = {"success": False, "error": str(e)}
 
                             succeeded = bool(isinstance(res, dict) and res.get("success") is True)
-                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
+                            durable.finish_pending(action_id, "done" if succeeded else "failed")
 
                             tool_plain = format_tool_call_plain("book_slot", args, res)
                             tools_list = list(pending.get("tools_so_far") or [])
@@ -1037,17 +1128,18 @@ def chat_page():
                                 }
 
                             st.session_state.pending_action = None
-                            st.rerun()
+                    finally:
+                        _clear_pending_ui_lock()
+                    st.rerun()
 
-            with c2:
-                if st.button("Cancel", type="secondary", use_container_width=True):
-                    with st.spinner("Checking the diary..."):
-                        _cancel_pending_choice(
-                            "book_slot",
-                            pending,
-                            args,
-                            {"success": False, "cancelled": True, "message": "Patient cancelled the booking."},
-                        )
+            elif decision == "cancel":
+                with st.spinner("Checking the diary..."):
+                    _cancel_pending_choice(
+                        "book_slot",
+                        pending,
+                        args,
+                        {"success": False, "cancelled": True, "message": "Patient cancelled the booking."},
+                    )
 
         elif tool_name == "cancel_appointment":
             ref_id = args.get("ref_id", "")
@@ -1079,8 +1171,29 @@ def chat_page():
 
             c1, c2 = st.columns([1, 1])
             with c1:
-                if st.button("Confirm cancellation", type="primary", use_container_width=True):
-                    if _claim_or_abort_pending(pending):
+                st.button(
+                    "Confirm cancellation",
+                    key=f"btn_confirm_cancel_appointment_{action_id}",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "confirm"),
+                )
+            with c2:
+                st.button(
+                    "Keep appointment",
+                    key=f"btn_cancel_cancel_appointment_{action_id}",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "cancel"),
+                )
+
+            if decision == "confirm":
+                if _claim_or_abort_pending(pending):
+                    try:
                         with st.spinner("Cancelling appointment..."):
                             patient_msgs = _patient_messages_from_session()
                             session_phones = guards.get_session_phones("S2", st.session_state.session_id)
@@ -1112,7 +1225,7 @@ def chat_page():
                                 res = {"success": False, "error": str(e)}
 
                             succeeded = bool(isinstance(res, dict) and res.get("success") is True)
-                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
+                            durable.finish_pending(action_id, "done" if succeeded else "failed")
 
                             tool_plain = format_tool_call_plain("cancel_appointment", args, res)
                             tools_list = list(pending.get("tools_so_far") or [])
@@ -1155,17 +1268,18 @@ def chat_page():
                                 }
 
                             st.session_state.pending_action = None
-                            st.rerun()
+                    finally:
+                        _clear_pending_ui_lock()
+                    st.rerun()
 
-            with c2:
-                if st.button("Keep appointment", type="secondary", use_container_width=True):
-                    with st.spinner("Keeping appointment..."):
-                        _cancel_pending_choice(
-                            "cancel_appointment",
-                            pending,
-                            args,
-                            {"success": False, "cancelled": False, "message": "Patient decided to keep the appointment."},
-                        )
+            elif decision == "cancel":
+                with st.spinner("Keeping appointment..."):
+                    _cancel_pending_choice(
+                        "cancel_appointment",
+                        pending,
+                        args,
+                        {"success": False, "cancelled": False, "message": "Patient decided to keep the appointment."},
+                    )
 
         elif tool_name == "reschedule_appointment":
             ref_id = args.get("ref_id", "")
@@ -1206,8 +1320,29 @@ def chat_page():
 
             c1, c2 = st.columns([1, 1])
             with c1:
-                if st.button("Confirm new time", type="primary", use_container_width=True):
-                    if _claim_or_abort_pending(pending):
+                st.button(
+                    "Confirm new time",
+                    key=f"btn_confirm_reschedule_appointment_{action_id}",
+                    type="primary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "confirm"),
+                )
+            with c2:
+                st.button(
+                    "Keep current time",
+                    key=f"btn_cancel_reschedule_appointment_{action_id}",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=ui_locked,
+                    on_click=_queue_pending_decision,
+                    args=(action_id, "cancel"),
+                )
+
+            if decision == "confirm":
+                if _claim_or_abort_pending(pending):
+                    try:
                         with st.spinner("Rescheduling appointment..."):
                             patient_msgs = _patient_messages_from_session()
                             session_phones = guards.get_session_phones("S2", st.session_state.session_id)
@@ -1239,7 +1374,7 @@ def chat_page():
                                 res = {"success": False, "error": str(e)}
 
                             succeeded = bool(isinstance(res, dict) and res.get("success") is True)
-                            durable.finish_pending(str(pending.get("action_id") or ""), "done" if succeeded else "failed")
+                            durable.finish_pending(action_id, "done" if succeeded else "failed")
 
                             tool_plain = format_tool_call_plain("reschedule_appointment", args, res)
                             tools_list = list(pending.get("tools_so_far") or [])
@@ -1295,17 +1430,18 @@ def chat_page():
                                 }
 
                             st.session_state.pending_action = None
-                            st.rerun()
+                    finally:
+                        _clear_pending_ui_lock()
+                    st.rerun()
 
-            with c2:
-                if st.button("Keep current time", type="secondary", use_container_width=True):
-                    with st.spinner("Keeping current appointment..."):
-                        _cancel_pending_choice(
-                            "reschedule_appointment",
-                            pending,
-                            args,
-                            {"success": False, "cancelled": False, "message": "Patient decided to keep the current appointment time."},
-                        )
+            elif decision == "cancel":
+                with st.spinner("Keeping current appointment..."):
+                    _cancel_pending_choice(
+                        "reschedule_appointment",
+                        pending,
+                        args,
+                        {"success": False, "cancelled": False, "message": "Patient decided to keep the current appointment time."},
+                    )
 
     # -----------------------------------------------------------------------------
     # Four Example Buttons (When Chat is Empty)
@@ -1361,6 +1497,7 @@ def chat_page():
 
         _scr = guards.screen_input("S2", st.session_state.session_id, prompt_to_process)
         if _scr.get("reset_history"):
+            _clear_pending_ui_lock()
             st.session_state.gemini_history = []
             st.session_state.pending_action = None
         if not _scr["allowed"]:
