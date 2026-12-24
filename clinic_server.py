@@ -439,8 +439,10 @@ def main() -> None:
         import uvicorn
         app = server.streamable_http_app()
         authed_app = _BearerAuthMiddleware(app, token)
-        logger.info("Starting Noor Skin Clinic MCP server (customer) over HTTP on 127.0.0.1:8765/mcp...")
-        uvicorn.run(authed_app, host="127.0.0.1", port=8765, log_level="warning")
+        host = os.getenv("CLINIC_HOST", "127.0.0.1").strip() or "127.0.0.1"
+        port = int(os.getenv("CLINIC_PORT") or os.getenv("PORT") or "8765")
+        logger.info(f"Starting Noor Skin Clinic MCP server (customer) over HTTP on http://{host}:{port}/mcp...")
+        uvicorn.run(authed_app, host=host, port=port, log_level="warning")
         return
 
     if args.role == "staff":
