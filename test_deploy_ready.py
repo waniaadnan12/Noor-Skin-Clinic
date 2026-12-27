@@ -32,7 +32,9 @@ REQUIRED_IGNORES = [
     "durable.db",
     "guard_log.csv",
     "guard_state.json",
+    "guard_report.txt",
     "*.bak",
+    "__pycache__/",
 ]
 
 
@@ -89,17 +91,19 @@ def main() -> int:
     tz_before_dotenv = (tz_idx != -1 and tzset_idx != -1 and dotenv_idx != -1 and tz_idx < tzset_idx < dotenv_idx)
     checks.append(("app.py Asia/Karachi TZ & tzset before load_dotenv", has_tz_try and tz_before_dotenv, f"tz_try={has_tz_try}, before_dotenv={tz_before_dotenv}"))
 
-    # 4. clinic_server.py host/port from env with safe local defaults
+    # 4. clinic_server.py host/port env vars & TZ="Asia/Karachi"
     srv_src = _read_text("clinic_server.py")
     ast.parse(srv_src, filename="clinic_server.py")
     has_srv_host = 'os.getenv("CLINIC_HOST", "127.0.0.1")' in srv_src
     has_srv_port = ('os.getenv("CLINIC_PORT")' in srv_src and 'os.getenv("PORT")' in srv_src and '"8765"' in srv_src)
-    checks.append(("clinic_server.py host/port env vars & defaults", has_srv_host and has_srv_port, f"host={has_srv_host}, port={has_srv_port}"))
+    srv_tz_ok = ('os.environ["TZ"] = "Asia/Karachi"' in srv_src and "time.tzset()" in srv_src)
+    checks.append(("clinic_server.py host/port/TZ env vars & defaults", has_srv_host and has_srv_port and srv_tz_ok, f"host={has_srv_host}, port={has_srv_port}, tz={srv_tz_ok}"))
 
-    # 5. slack_bot.py MCP_HTTP_URL from env with safe local default
+    # 5. slack_bot.py MCP_HTTP_URL & TZ="Asia/Karachi"
     sbot_src = _read_text("slack_bot.py")
     ast.parse(sbot_src, filename="slack_bot.py")
     has_sbot_env = 'os.getenv("MCP_HTTP_URL", "http://127.0.0.1:8765/mcp")' in sbot_src
+    sbot_tz_ok = ('os.environ["TZ"] = "Asia/Karachi"' in sbot_src and "time.tzset()" in sbot_src)
     orig_url_env = os.environ.pop("MCP_HTTP_URL", None)
     try:
         import slack_bot
@@ -115,7 +119,7 @@ def main() -> int:
             os.environ["MCP_HTTP_URL"] = orig_url_env
         if "slack_bot" in sys.modules:
             importlib.reload(sys.modules["slack_bot"])
-    checks.append(("slack_bot.py MCP_HTTP_URL env var & default", has_sbot_env and default_ok and override_ok, f"src={has_sbot_env}, default={default_ok}, override={override_ok}"))
+    checks.append(("slack_bot.py MCP_HTTP_URL/TZ env var & default", has_sbot_env and sbot_tz_ok and default_ok and override_ok, f"src={has_sbot_env}, tz={sbot_tz_ok}, default={default_ok}, override={override_ok}"))
 
     # 6. Real data files unchanged
     after_hashes = _sha256_map()

@@ -7,7 +7,14 @@ import os
 import re
 import sys
 import threading
+import time
 from typing import Callable, Optional
+
+os.environ["TZ"] = "Asia/Karachi"
+try:
+    time.tzset()
+except Exception:
+    pass
 
 from dotenv import dotenv_values
 from google import genai
