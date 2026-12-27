@@ -11,6 +11,12 @@ import time
 from datetime import timedelta
 from typing import Optional
 
+os.environ["TZ"] = "Asia/Karachi"
+try:
+    time.tzset()
+except Exception:
+    pass
+
 from dotenv import dotenv_values
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
