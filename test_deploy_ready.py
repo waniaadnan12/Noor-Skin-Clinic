@@ -76,12 +76,15 @@ def main() -> int:
     missing_ignores = [item for item in REQUIRED_IGNORES if not _is_ignored(gitignore_lines, item)]
     checks.append((".gitignore required entries", len(missing_ignores) == 0, f"missing={missing_ignores}"))
 
-    # 2. Dependency files present
+    # 2. Dependency files present (and mcp included in requirements.txt for Streamlit Cloud)
     has_uv_lock = os.path.isfile(os.path.join(BASE_DIR, "uv.lock"))
     has_req = os.path.isfile(os.path.join(BASE_DIR, "requirements.txt"))
-    checks.append(("uv.lock and requirements.txt exist", has_uv_lock and has_req, f"uv.lock={has_uv_lock}, requirements.txt={has_req}"))
+    req_src = _read_text("requirements.txt") if has_req else ""
+    has_mcp_req = any(line.strip().lower().startswith("mcp") for line in req_src.splitlines())
+    has_admin_page = os.path.isfile(os.path.join(BASE_DIR, "pages", "admin.py"))
+    checks.append(("uv.lock, requirements.txt (with mcp), and pages/admin.py exist", has_uv_lock and has_req and has_mcp_req and has_admin_page, f"uv.lock={has_uv_lock}, req={has_req}, mcp={has_mcp_req}, admin={has_admin_page}"))
 
-    # 3. app.py TZ="Asia/Karachi" + time.tzset() inside try/except before load_dotenv()
+    # 3. app.py TZ="Asia/Karachi" + time.tzset() before load_dotenv() and stdio MCP wiring
     app_src = _read_text("app.py")
     ast.parse(app_src, filename="app.py")
     tz_idx = app_src.find('os.environ["TZ"] = "Asia/Karachi"')
@@ -89,7 +92,12 @@ def main() -> int:
     dotenv_idx = app_src.find("load_dotenv()")
     has_tz_try = ("try:" in app_src and "except Exception:" in app_src and tz_idx != -1 and tzset_idx != -1)
     tz_before_dotenv = (tz_idx != -1 and tzset_idx != -1 and dotenv_idx != -1 and tz_idx < tzset_idx < dotenv_idx)
-    checks.append(("app.py Asia/Karachi TZ & tzset before load_dotenv", has_tz_try and tz_before_dotenv, f"tz_try={has_tz_try}, before_dotenv={tz_before_dotenv}"))
+    has_stdio_mcp = (
+        "StdioServerParameters" in app_src
+        and "stdio_client" in app_src
+        and "clinic_server.py" in app_src
+    )
+    checks.append(("app.py Asia/Karachi TZ & tzset before load_dotenv + stdio MCP", has_tz_try and tz_before_dotenv and has_stdio_mcp, f"tz_try={has_tz_try}, before_dotenv={tz_before_dotenv}, stdio_mcp={has_stdio_mcp}"))
 
     # 4. clinic_server.py host/port env vars & TZ="Asia/Karachi"
     srv_src = _read_text("clinic_server.py")

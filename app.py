@@ -1,3 +1,5 @@
+import asyncio
+import json
 import os
 import sys
 import re
@@ -6,8 +8,11 @@ import csv
 import html
 import base64
 import secrets
+from concurrent.futures import ThreadPoolExecutor
 import pandas as pd
 from dotenv import load_dotenv
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 import guards
 import streamlit as st
 from google import genai
@@ -17,6 +22,58 @@ from clinic_theme import CUSTOM_CSS
 # -----------------------------------------------------------------------------
 # Configuration and API Key Handling
 # -----------------------------------------------------------------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CLINIC_SERVER_PATH = os.path.join(BASE_DIR, "clinic_server.py")
+
+
+async def _run_mcp_stdio_call(tool_name: str | None, args: dict | None = None):
+    """Start clinic_server.py over stdio inside the app container and call a tool (or list tools)."""
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[CLINIC_SERVER_PATH],
+        cwd=BASE_DIR,
+        env=os.environ.copy(),
+    )
+    async with stdio_client(params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            if tool_name is None:
+                res = await session.list_tools()
+                return [t.name for t in res.tools]
+            res = await session.call_tool(tool_name, args or {})
+            raw_txt = res.content[0].text if getattr(res, "content", None) else ""
+            if not raw_txt:
+                return {"success": not getattr(res, "isError", False)}
+            try:
+                parsed = json.loads(raw_txt)
+                if isinstance(parsed, dict):
+                    return parsed
+                return {"success": not getattr(res, "isError", False), "result": parsed}
+            except (json.JSONDecodeError, TypeError):
+                key = "error" if getattr(res, "isError", False) else "result"
+                return {"success": not getattr(res, "isError", False), key: raw_txt}
+
+
+def _call_mcp_stdio(tool_name: str | None, args: dict | None = None):
+    """Synchronously invoke clinic_server.py over stdio from Streamlit."""
+    try:
+        asyncio.get_running_loop()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, _run_mcp_stdio_call(tool_name, args)).result()
+    except RuntimeError:
+        return asyncio.run(_run_mcp_stdio_call(tool_name, args))
+
+
+@st.cache_resource(show_spinner=False)
+def _check_mcp_stdio_status() -> tuple[bool, int]:
+    """Verify clinic_server.py starts cleanly over stdio and return (ok, tool_count)."""
+    try:
+        names = _call_mcp_stdio(None)
+        return bool(names), len(names or [])
+    except Exception:
+        return False, 0
+
+
 # Ensure clinic timezone in UTC cloud containers before loading env or date logic
 os.environ["TZ"] = "Asia/Karachi"
 try:
@@ -1093,7 +1150,7 @@ def chat_page():
                                     if not chk["allowed"]:
                                         res = {"success": False, "error": chk["reply"]}
                                     else:
-                                        res = book_slot(**args)
+                                        res = _call_mcp_stdio("book_slot", args)
                                 res = guards.screen_tool_result("S2", st.session_state.session_id, res)
                             except Exception as e:
                                 res = {"success": False, "error": str(e)}
@@ -1223,7 +1280,7 @@ def chat_page():
                                     if not chk["allowed"]:
                                         res = {"success": False, "error": chk["reply"]}
                                     else:
-                                        res = cancel_appointment(**args)
+                                        res = _call_mcp_stdio("cancel_appointment", args)
                                         found_ok = bool(isinstance(res, dict) and res.get("success") is True)
                                         guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
                                         guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
@@ -1372,7 +1429,7 @@ def chat_page():
                                     if not chk["allowed"]:
                                         res = {"success": False, "error": chk["reply"]}
                                     else:
-                                        res = reschedule_appointment(**args)
+                                        res = _call_mcp_stdio("reschedule_appointment", args)
                                         found_ok = bool(isinstance(res, dict) and res.get("success") is True)
                                         guards.record_lookup_result(f"S2:{st.session_state.session_id}", found_ok)
                                         guards.record_lookup_result(f"ref:{guards.normalize_text(clean_ref)}", found_ok)
@@ -1544,11 +1601,11 @@ def chat_page():
                     temperature=0.0
                 )
 
-                # Read-only tools only in the chat loop; mutating tools require the Confirm button.
+                # Read-only tools only in the chat loop (served via stdio MCP); mutating tools require the Confirm button.
                 tool_map = {
-                    "find_free_slots": find_free_slots,
-                    "find_my_appointments": find_my_appointments,
-                    "search_clinic_docs": search_clinic_docs,
+                    "find_free_slots": lambda **kw: _call_mcp_stdio("find_free_slots", kw),
+                    "find_my_appointments": lambda **kw: _call_mcp_stdio("find_my_appointments", kw),
+                    "search_clinic_docs": lambda **kw: _call_mcp_stdio("search_clinic_docs", kw),
                 }
                 lookup_ran = False
 
@@ -1835,5 +1892,10 @@ with st.sidebar:
     st.page_link(admin_page_obj, label="Admin Console", icon="🔒", use_container_width=True)
     st.markdown('</div>', unsafe_allow_html=True)
     st.markdown('</div><div class="sidebar-nav-divider"></div>', unsafe_allow_html=True)
+    mcp_ok, _ = _check_mcp_stdio_status()
+    if mcp_ok:
+        st.caption("🟢 Clinic Server (MCP): running, started by this app")
+    else:
+        st.caption("🔴 Clinic Server (MCP): unavailable")
 
 pg.run()

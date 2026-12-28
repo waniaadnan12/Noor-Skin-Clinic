@@ -2,3 +2,4 @@ google-genai
 python-dotenv
 streamlit
 pandas
+mcp>=2
