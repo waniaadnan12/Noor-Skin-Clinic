@@ -785,8 +785,11 @@ def sanitize_phone(phone: Optional[str]) -> tuple[Optional[str], Optional[str]]:
     digits = "".join(_PHONE_DIGIT_WORDS.get(m.group(0).lower(), m.group(0)) for m in tokens)
     digits = _normalize_phone_digits(digits)
 
-    if len(digits) < 10 or len(digits) > 13:
-        return None, "Invalid phone number: please provide a 10-to-13 digit phone number."
+    if not re.fullmatch(r"03\d{9}", digits):
+        return (
+            None,
+            "Invalid Pakistani mobile number. Please enter an 11-digit number starting with 03 (e.g. 03001234567) or +92 3XX XXXXXXX.",
+        )
     if len(set(digits)) == 1 or digits in {"0123456789", "1234567890", "01234567890", "0210000000"}:
         return None, "Invalid phone number. Please provide your real phone number."
     try:
@@ -3123,6 +3126,23 @@ def run_selftest():
 
                     c14_pass = c14_bad_pend and c14_bad_csv and c14_no_ok and c14_can_ok and c14_busy_ok and c14_res_ok and c14_inst_ok
                     print(f"Check 14 - Slack cancel/reschedule (cancel, reschedule, wrong phone, busy slot, no-confirm): {'PASS' if c14_pass else 'FAIL'}")
+
+                    # CHECK 15: strict Pakistani mobile phone validation (11-digit 03 or +92 3XX normalized to 03)
+                    _, e15_10 = sanitize_phone("0300123456")
+                    _, e15_12 = sanitize_phone("030012345678")
+                    _, e15_021 = sanitize_phone("02112345678")
+                    _, e15_short92 = sanitize_phone("+9230012345")
+                    p15_local, e15_local = sanitize_phone("03211234567")
+                    p15_intl, e15_intl = sanitize_phone("+92 321 1234567")
+                    c15_pass = (
+                        bool(e15_10)
+                        and bool(e15_12)
+                        and bool(e15_021)
+                        and bool(e15_short92)
+                        and p15_local == "03211234567" and e15_local is None
+                        and p15_intl == "03211234567" and e15_intl is None
+                    )
+                    print(f"Check 15 - strict Pakistani mobile validation (03XXXXXXXXX / +92 3XX): {'PASS' if c15_pass else 'FAIL'}")
                 finally:
                     _sbot._load_env, _sbot._get_gemini_client, _sbot._call_mcp_async, _sbot.asyncio = orig_sbot
                     globals()["call_gemini_with_retry"], globals()["maybe_fix_reply_language"] = orig_agent_fns
