@@ -1697,7 +1697,17 @@ def chat_page():
                                         role="user",
                                         parts=[types.Part.from_function_response(name=mutating_call.name, response={"result": err_res})]
                                     ))
-                                    continue
+                                    if "clinic's number" in phone_err.lower():
+                                        final_agent_text = phone_err
+                                    elif reply_lang == "Roman Urdu":
+                                        final_agent_text = "Barah-e-karam poora 11 hindson ka Pakistani mobile number likhein jo 03 se shuru ho (maslan 03001234567) ya +92 3XX XXXXXXX."
+                                    else:
+                                        final_agent_text = "Please send a complete 11-digit Pakistani mobile number starting with 03 (e.g. 03001234567) or +92 3XX XXXXXXX."
+                                    st.session_state.gemini_history.append(types.Content(
+                                        role="model",
+                                        parts=[types.Part.from_text(text=final_agent_text)],
+                                    ))
+                                    break
                                 args["phone"] = typed_phone
                             if mutating_call.name in ("cancel_appointment", "reschedule_appointment"):
                                 typed_phone, clean_ref, cred_err = verify_lookup_credentials(
@@ -1850,10 +1860,13 @@ def chat_page():
                     append_conversation_row(st.session_state.session_id, "patient", guards.redact_text(prompt_to_process))
 
                 status.update(label="Done", state="complete", expanded=False)
-            except Exception:
+            except Exception as exc:
                 del st.session_state.gemini_history[init_hist_len:]
                 turn_failed = True
-                status.update(label="Gemini is busy", state="error", expanded=False)
+                if agent.is_gemini_transient_error(exc):
+                    status.update(label="Gemini is busy", state="error", expanded=False)
+                else:
+                    status.update(label="Could not complete request", state="error", expanded=False)
 
         if turn_failed:
             st.markdown("""

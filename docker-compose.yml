@@ -1,0 +1,39 @@
+services:
+  clinic-mcp:
+    build: .
+    command: ["python", "clinic_server.py", "--http"]
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Karachi
+      CLINIC_HOST: "0.0.0.0"
+      CLINIC_PORT: "8765"
+    ports:
+      - "8765:8765"
+    volumes:
+      - .:/app
+
+  clinic-web:
+    build: .
+    command: ["streamlit", "run", "app.py", "--server.port", "8501", "--server.address", "0.0.0.0", "--server.headless", "true"]
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Karachi
+    ports:
+      - "8501:8501"
+    volumes:
+      - .:/app
+
+  clinic-slack:
+    build: .
+    command: ["python", "slack_bot.py"]
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Karachi
+      MCP_HTTP_URL: "http://clinic-mcp:8765/mcp"
+    depends_on:
+      - clinic-mcp
+    volumes:
+      - .:/app

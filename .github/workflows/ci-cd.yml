@@ -1,0 +1,61 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [dev, master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Syntax check all Python files (ast.parse)
+        run: |
+          uv run python -c "
+          import ast, pathlib
+          files = [p for p in pathlib.Path('.').rglob('*.py') if '.venv' not in p.parts]
+          for p in files:
+              ast.parse(p.read_text(encoding='utf-8'), filename=str(p))
+          print(f'ast.parse OK ({len(files)} files)')
+          "
+
+      - name: Run offline test suite
+        env:
+          CLINIC_DURABLE_DB: ${{ runner.temp }}/durable_ci.db
+        run: |
+          uv run python test_deploy_ready.py
+          uv run python agent.py --selftest
+          uv run python rag_check.py
+          uv run python test_tools.py --offline
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy to AWS EC2
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_deploy.pem
+          chmod 600 ~/.ssh/ec2_deploy.pem
+          USER_CLEAN="$(printf '%s' "$EC2_USER" | tr -d '\r\n ')"
+          HOST_CLEAN="$(printf '%s' "$EC2_HOST" | tr -d '\r\n ')"
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2_deploy.pem "${USER_CLEAN}@${HOST_CLEAN}" "bash ~/update_clinic.sh"
+
+      - name: Remove temporary SSH key
+        if: always()
+        run: rm -f ~/.ssh/ec2_deploy.pem

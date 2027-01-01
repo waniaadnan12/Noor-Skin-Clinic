@@ -1,0 +1,12 @@
+.git
+.venv
+.env
+__pycache__/
+*.pyc
+*.bak
+memory.db*
+durable.db*
+guard_state.json
+guard_log.csv
+guard_report.txt
+.pytest_cache/
